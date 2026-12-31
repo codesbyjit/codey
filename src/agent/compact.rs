@@ -486,7 +486,7 @@ impl AutoCompactor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::run_agent;
+    use crate::agent::{run_agent, SubagentEvent};
     use crate::config::ConfirmationMode;
     use crate::provider::{
         CompletionRequest, CompletionResult, DeltaSink, FinishDecision, ProviderError, StreamDelta,
@@ -656,6 +656,13 @@ mod tests {
         drop(events);
         let mut notices = Vec::new();
         while let Some(event) = sent.recv().await {
+            let event = match event {
+                AgentEvent::Subagent {
+                    event: SubagentEvent::Run(event),
+                    ..
+                } => *event,
+                event => event,
+            };
             match event {
                 AgentEvent::Notice(text) => notices.push(text),
                 AgentEvent::AssistantText(text) => assert_eq!(text, "done"),

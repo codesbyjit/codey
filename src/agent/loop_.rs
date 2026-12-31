@@ -1,12 +1,13 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 
+use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
-use super::approval::{self, AllowRules, Approval, ApprovalReply};
+use super::approval::{self, Approval, ApprovalReply};
 use super::compact::AutoCompactor;
-use super::subagent::{self, parse_delegate_args, run_subagent, MAX_SUBAGENTS, MAX_SUBAGENT_DEPTH};
-use super::{summarize_args, AgentEvent, EventSink, Limits, Session};
+use super::subagent::{self, run_subagent, Delegation, Parent, MAX_SUBAGENT_DEPTH};
+use super::{next_call_id, summarize_args, AgentEvent, EventSink, Session};
 use crate::config::ConfirmationMode;
 use crate::provider::{CompletionRequest, FinishDecision, Provider, StreamDelta};
 use crate::tools::{ToolContext, ToolRegistry};
@@ -26,6 +27,7 @@ pub async fn run_agent(
     active_subagents: Arc<AtomicUsize>,
     allowed_tools: Option<Vec<String>>,
 ) -> Result<String, String> {
+    // The one directory that tools run in and that approvals are decided for.
     let workspace = session.workspace();
     let tool_ctx = ToolContext::new(workspace.clone());
 
@@ -53,6 +55,7 @@ pub async fn run_agent(
         }
 
         compactor.run_if_due(session, events).await;
+        subagent::report_progress(session, events);
 
         let _ = events.send(AgentEvent::Status("thinking…".into()));
 
@@ -131,15 +134,29 @@ pub async fn run_agent(
                 return Ok(text);
             }
 
-            FinishDecision::ToolCall { name, arguments } => {
+            FinishDecision::ToolCall {
+                name,
+                mut arguments,
+            } => {
                 if !streamed_answer.trim().is_empty() {
                     let _ = events.send(AgentEvent::ClearAssistant);
                 }
 
+                let id = next_call_id();
                 let _ = events.send(AgentEvent::ToolCall {
+                    id: id.clone(),
                     name: name.clone(),
                     summary: summarize_args(&arguments),
                 });
+                let refuse = |session: &mut Session, arguments: &Value, msg: String| {
+                    let _ = events.send(AgentEvent::ToolResult {
+                        id: id.clone(),
+                        name: name.clone(),
+                        output: msg.clone(),
+                        is_error: true,
+                    });
+                    session.add_tool_result(&name, arguments, &msg, true);
+                };
 
                 if let Some(allowed) = &allowed_tools {
                     if !allowed.contains(&name) {
@@ -147,13 +164,19 @@ pub async fn run_agent(
                             "Tool `{name}` is not permitted for this subagent (allowed: {}).",
                             allowed.join(", ")
                         );
-                        let _ = events.send(AgentEvent::ToolResult {
-                            name: name.clone(),
-                            output: msg.clone(),
-                            is_error: true,
-                        });
-                        session.add_tool_result(&name, &arguments, &msg, true);
+                        refuse(session, &arguments, msg);
                         continue;
+                    }
+                }
+
+                // Before the approval, which has to be about the path that is really used.
+                if let Some(confine) = session.confine() {
+                    match confine.arguments(&name, &arguments) {
+                        Ok(confined) => arguments = confined,
+                        Err(msg) => {
+                            refuse(session, &arguments, msg);
+                            continue;
+                        }
                     }
                 }
 
@@ -175,32 +198,23 @@ pub async fn run_agent(
                         ApprovalReply::AllowForSession => session.allow_rules().allow(request.rule),
                         ApprovalReply::Deny => {
                             let msg = format!("Permission denied for `{name}`.");
-                            let _ = events.send(AgentEvent::ToolResult {
-                                name: name.clone(),
-                                output: msg.clone(),
-                                is_error: true,
-                            });
-                            session.add_tool_result(&name, &arguments, &msg, true);
+                            refuse(session, &arguments, msg);
                             continue;
                         }
                     }
                 }
 
                 let output = if name == super::DELEGATE_TOOL {
-                    execute_delegate(
-                        &name,
-                        &arguments,
+                    let parent = Parent {
+                        session,
                         provider,
                         events,
                         confirmation_mode,
                         headless,
-                        &workspace,
                         depth,
-                        active_subagents.clone(),
-                        session.allow_rules().clone(),
-                        session.context().limits(),
-                    )
-                    .await
+                        active: &active_subagents,
+                    };
+                    execute_delegate(&arguments, &id, parent).await
                 } else {
                     registry.execute(&name, &arguments, &tool_ctx).await
                 };
@@ -211,6 +225,7 @@ pub async fn run_agent(
                 };
 
                 let _ = events.send(AgentEvent::ToolResult {
+                    id: id.clone(),
                     name: name.clone(),
                     output: out.clone(),
                     is_error,
@@ -235,55 +250,21 @@ async fn request_permission(events: &EventSink, description: String) -> Approval
     rx.await.unwrap_or(ApprovalReply::Deny)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn execute_delegate(
-    _name: &str,
-    arguments: &serde_json::Value,
-    provider: &Arc<dyn Provider>,
-    events: &EventSink,
-    confirmation_mode: ConfirmationMode,
-    headless: bool,
-    workspace: &std::path::Path,
-    depth: usize,
-    active_subagents: Arc<AtomicUsize>,
-    allow_rules: AllowRules,
-    limits: Limits,
+    arguments: &Value,
+    call: &str,
+    parent: Parent<'_>,
 ) -> Result<String, String> {
-    let (agent_name, task) = parse_delegate_args(arguments)
-        .ok_or_else(|| "delegate_subagent requires `agent` and `task` arguments.".to_string())?;
-
-    if depth >= MAX_SUBAGENT_DEPTH {
+    let delegation = Delegation::parse(arguments)?;
+    if parent.depth >= MAX_SUBAGENT_DEPTH {
         return Err(format!(
             "Maximum subagent depth ({MAX_SUBAGENT_DEPTH}) reached; cannot delegate further."
         ));
     }
-    if active_subagents.load(Ordering::SeqCst) >= MAX_SUBAGENTS {
-        return Err(format!(
-            "Maximum concurrent subagents ({MAX_SUBAGENTS}) reached."
-        ));
-    }
-
-    let defs = subagent::builtin_subagents();
-    let def = defs
-        .iter()
-        .find(|d| d.name == agent_name)
-        .ok_or_else(|| format!("Unknown subagent `{agent_name}`."))?;
-
-    let _ = events.send(AgentEvent::Status(format!("delegating to `{agent_name}`…")));
-    run_subagent(
-        provider,
-        def,
-        &task,
-        depth,
-        events,
-        confirmation_mode,
-        headless,
-        workspace,
-        active_subagents,
-        allow_rules,
-        limits,
-    )
-    .await
+    let agent = delegation.def.name;
+    let status = AgentEvent::Status(format!("delegating to `{agent}`…"));
+    let _ = parent.events.send(status);
+    run_subagent(&delegation, call, parent).await
 }
 
 #[cfg(test)]
@@ -291,7 +272,7 @@ mod tests {
     use super::*;
     use crate::provider::{CompletionResult, DeltaSink, ProviderError};
     use crate::tools::builtin_registry;
-    use serde_json::{json, Value};
+    use serde_json::json;
     use std::collections::VecDeque;
     use std::path::PathBuf;
     use std::sync::Mutex;

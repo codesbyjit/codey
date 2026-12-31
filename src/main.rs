@@ -7,7 +7,7 @@ use tokio::sync::mpsc;
 use codey::{
     agent::prompt::build_system_prompt,
     agent::skills::{self, Skill},
-    agent::{checkpoint, instructions, subagent, AgentEvent, Limits, Session},
+    agent::{checkpoint, instructions, subagent, AgentEvent, Limits, Session, SubagentEvent},
     config::ConfirmationMode,
     provider::create_provider,
     tools::{builtin_registry, ToolRegistry},
@@ -96,6 +96,95 @@ fn prepare_run(
     (prompt, used.message)
 }
 
+/// Prints a headless run. The answer and the names of the tools go to `out`, all else to
+/// `err`. What a subagent does is marked with its ID, and never goes to `out`.
+struct Printer<O, E> {
+    out: O,
+    err: E,
+    save_failed: bool,
+}
+
+impl<O: Write, E: Write> Printer<O, E> {
+    fn new(out: O, err: E) -> Self {
+        Self {
+            out,
+            err,
+            save_failed: false,
+        }
+    }
+
+    fn print(&mut self, event: AgentEvent) {
+        // Errors are ignored: a run should not stop because nobody reads its output.
+        let _ = match event {
+            // `Finished` has the whole answer.
+            AgentEvent::AssistantText(_) | AgentEvent::ClearAssistant => Ok(()),
+            AgentEvent::ToolCall { name, .. } => writeln!(self.out, "\n[tool] {name}"),
+            AgentEvent::ToolResult {
+                output,
+                is_error: true,
+                ..
+            } => writeln!(self.err, "[tool error] {output}"),
+            AgentEvent::ToolResult { output, .. } => {
+                writeln!(self.err, "[tool result]\n{output}")
+            }
+            AgentEvent::Finished(text) => match codey::provider::clean_answer(&text) {
+                text if text.is_empty() => Ok(()),
+                text => writeln!(self.out, "{text}"),
+            },
+            AgentEvent::Error(e) => writeln!(self.err, "\nerror: {e}"),
+            AgentEvent::Status(s) => writeln!(self.err, "[{s}]"),
+            AgentEvent::Notice(s) => writeln!(self.err, "{s}"),
+            AgentEvent::SaveFailed(reason) => {
+                match std::mem::replace(&mut self.save_failed, true) {
+                    true => Ok(()),
+                    false => writeln!(self.err, "Sessions can't be saved: {reason}"),
+                }
+            }
+            AgentEvent::Subagent { id, event } => self.print_subagent(&id, event),
+            // The TUI's own, and nothing asks for permission here.
+            AgentEvent::UserMessage(_)
+            | AgentEvent::Cancelled
+            | AgentEvent::PermissionRequest { .. } => Ok(()),
+        };
+    }
+
+    fn print_subagent(&mut self, id: &str, event: SubagentEvent) -> io::Result<()> {
+        let text = match event {
+            SubagentEvent::Started { info, .. } => format!("started: {}", info.task),
+            SubagentEvent::Ended(info) => info.status.label().to_string(),
+            SubagentEvent::HasCopy { .. } | SubagentEvent::Tokens(_) => return Ok(()),
+            SubagentEvent::Run(event) => match *event {
+                AgentEvent::Status(s) => s,
+                AgentEvent::ToolCall { name, summary, .. } => {
+                    format!("[tool] {}", codey::tui::brief_call(&name, &summary))
+                }
+                AgentEvent::ToolResult {
+                    output,
+                    is_error: true,
+                    ..
+                } => format!("[tool error] {output}"),
+                AgentEvent::Error(e) => format!("error: {e}"),
+                AgentEvent::Notice(s) => s,
+                // Its answer comes with the result of the call that started it. Results
+                // of its tools would bury the rest; its session file has them.
+                AgentEvent::Finished(_)
+                | AgentEvent::AssistantText(_)
+                | AgentEvent::ClearAssistant
+                | AgentEvent::ToolResult { .. }
+                | AgentEvent::UserMessage(_)
+                | AgentEvent::Cancelled
+                | AgentEvent::PermissionRequest { .. }
+                | AgentEvent::SaveFailed(_)
+                | AgentEvent::Subagent { .. } => return Ok(()),
+            },
+        };
+        for line in text.trim_end().lines() {
+            writeln!(self.err, "[{id}] {line}")?;
+        }
+        Ok(())
+    }
+}
+
 async fn run_headless(prompt: &str) -> Result<(), Box<dyn std::error::Error>> {
     let config = codey::config::Config::load()?;
     let provider = create_provider(&config)?;
@@ -112,45 +201,9 @@ async fn run_headless(prompt: &str) -> Result<(), Box<dyn std::error::Error>> {
     let (tx, mut rx) = mpsc::unbounded_channel::<AgentEvent>();
 
     let printer = tokio::spawn(async move {
-        let mut pending = String::new();
+        let mut printer = Printer::new(io::stdout(), io::stderr());
         while let Some(event) = rx.recv().await {
-            match event {
-                AgentEvent::AssistantText(t) => {
-                    pending.push_str(&t);
-                }
-                AgentEvent::ClearAssistant => {
-                    pending.clear();
-                }
-                AgentEvent::ToolCall { name, .. } => {
-                    pending.clear();
-                    println!("\n[tool] {name}");
-                }
-                AgentEvent::ToolResult {
-                    output, is_error, ..
-                } => {
-                    if is_error {
-                        eprintln!("[tool error] {output}");
-                    } else {
-                        eprintln!("[tool result]\n{output}");
-                    }
-                }
-                AgentEvent::Finished(text) => {
-                    let clean = codey::provider::clean_answer(&text);
-                    if !clean.is_empty() {
-                        println!("{clean}");
-                    }
-                }
-                AgentEvent::Error(e) => {
-                    eprintln!("\nerror: {e}");
-                }
-                AgentEvent::Status(s) => {
-                    eprintln!("[{s}]");
-                }
-                AgentEvent::Notice(s) => {
-                    eprintln!("{s}");
-                }
-                _ => {}
-            }
+            printer.print(event);
         }
     });
 
@@ -176,7 +229,9 @@ async fn run_headless(prompt: &str) -> Result<(), Box<dyn std::error::Error>> {
 
     match result {
         Ok(_answer) => {
-            let _ = session.save();
+            if let Err(e) = session.save() {
+                eprintln!("The session could not be saved: {e:#}");
+            }
         }
         Err(e) => {
             eprintln!("\nCodey failed: {e}");
@@ -278,6 +333,58 @@ fn print_help() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_subagents_answer_is_not_printed_as_the_answer() {
+        let info = Session::new()
+            .for_subagent("explorer", "look\naround", true)
+            .subagent()
+            .cloned()
+            .unwrap();
+        let id = info.id.clone();
+        let sub = |event| AgentEvent::Subagent {
+            id: info.id.clone(),
+            event,
+        };
+        let run = |event| sub(SubagentEvent::Run(Box::new(event)));
+        let call = |id: &str, name: &str, path: &str| AgentEvent::ToolCall {
+            id: id.into(),
+            name: name.into(),
+            summary: format!(r#"{{"path": "{path}"}}"#),
+        };
+        let mut printer = Printer::new(Vec::new(), Vec::new());
+        for event in [
+            call("1", "delegate_subagent", ""),
+            sub(SubagentEvent::Started {
+                info: info.clone(),
+                call: "1".into(),
+                file: None,
+            }),
+            run(call("2", "read_file", "a.rs")),
+            run(AgentEvent::AssistantText("sub answer".into())),
+            run(AgentEvent::Finished("sub answer".into())),
+            sub(SubagentEvent::Ended(info.clone())),
+            AgentEvent::SaveFailed("disk full".into()),
+            AgentEvent::SaveFailed("disk full".into()),
+            AgentEvent::AssistantText("main answer".into()),
+            AgentEvent::Finished("main answer".into()),
+        ] {
+            printer.print(event);
+        }
+        let out = String::from_utf8(printer.out).unwrap();
+        assert_eq!(out, "\n[tool] delegate_subagent\nmain answer\n");
+        let err = String::from_utf8(printer.err).unwrap();
+        for line in [
+            "started: look",
+            "around",
+            "[tool] read_file a.rs",
+            "running",
+        ] {
+            assert!(err.contains(&format!("[{id}] {line}\n")), "{line}\n{err}");
+        }
+        assert_eq!(err.matches("disk full").count(), 1);
+        assert!(!err.contains("sub answer"));
+    }
 
     #[test]
     fn an_invoked_skill_is_in_the_system_prompt_once() {

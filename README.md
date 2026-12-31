@@ -22,7 +22,8 @@ talks to an OpenRouter-compatible model.
   automatically and injected into the system prompt.
 - **Review and test-fix** — `/review` looks for problems in your changes, and `/test-fix`
   runs the project's checks and fixes what fails.
-- **Subagents** — delegate exploration/review/testing to specialized subagents.
+- **Subagents** — delegate exploration, coding, review and testing to specialized
+  subagents, and watch them in a pane.
 - **Provider abstraction** — OpenRouter by default; swap in other
   OpenAI-compatible or Anthropic providers via a single trait.
 
@@ -125,6 +126,25 @@ anything. The answer is only shown on screen: the run doesn't see it and it isn'
 You can ask one question at a time. A pending one survives the end or the cancelling of
 the run, and is dropped when you clear or switch the session. `/btw` works only in the TUI.
 
+### Subagents
+
+Codey can hand a part of the work to a subagent: `explorer` and `reviewer` only read,
+`coder` changes files, and `tester` runs commands. While they work, a pane shows the task,
+status, estimated tokens and latest activity of each. `/agents` lists those of the current
+session and where their own session files are.
+
+- A `coder` works in its own copy of the workspace, in `.codey/history/copies/`, which has
+  everything but the files that git ignores. When it succeeds, its changes are merged and
+  belong to the turn, so `/undo` and `/diff` cover them.
+- If a file also changed in the workspace in the same place, or the workspace has a file of
+  that name that the copy lacked, such as `.env`, yours stays as it is. The coder's other
+  changes are merged, but then it deletes nothing. Codey names the files and the `git`
+  command that shows the coder's version.
+- The changes of a coder that failed or was cancelled are kept in the same way, as long as
+  the turn is kept.
+- A `tester` works in the workspace itself, one at a time. So does a `coder` if there is no
+  checkpoint of the turn; Codey says so.
+
 ### Compaction
 
 Codey compacts a conversation by itself, in the TUI, headless and in subagents, when the
@@ -168,7 +188,8 @@ count as ignore rules, so files ignored in other ways are copied into the histor
    answer** (`{"type":"final",...}`). Codey is tolerant: it also understands
    Claude-style XML tool calls and plain prose.
 3. Tool results are observed, and the loop continues until a final answer.
-4. The conversation is saved as a JSON session on disk.
+4. The conversation is saved as a JSON session on disk. The TUI goes on with the one that
+   was used last.
 
 ## Configuration
 
@@ -195,7 +216,8 @@ External (MCP) tools count as network calls. The older names still work: `always
 
 "Allow for this session" covers only that exact command, that tool inside the
 workspace, that tool on that exact outside path, or that external tool. It is
-forgotten when Codey exits.
+forgotten when Codey exits. For writes it covers one workspace, so each `coder`, whose
+workspace is a copy, asks again.
 
 **Headless mode (`codey "your task"`) never asks, whatever the mode**, because nobody
 is there to answer. It can edit files and run any command unprompted, also in `/review` and

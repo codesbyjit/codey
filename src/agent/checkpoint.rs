@@ -4,6 +4,8 @@
 //! A turn has a start and an end commit. Their trees hold paths relative to the
 //! workspace. The user's own repository is never written to.
 //!
+//! The same repository gives subagents their own copies of the workspace; see [`copy`].
+//!
 //! Everything here blocks on git and the file system, except [`begin_turn`],
 //! [`end_turn`] and [`before_write`], which move that work to a blocking thread.
 
@@ -20,7 +22,9 @@ use serde::{Deserialize, Serialize};
 
 use super::{AgentEvent, EventSink};
 
-const HISTORY_DIR: &str = ".codey/history";
+pub mod copy;
+
+pub(super) const HISTORY_DIR: &str = ".codey/history";
 const MAX_TURNS: usize = if cfg!(test) { 5 } else { 50 };
 const GIT_TIMEOUT: Duration = Duration::from_secs(60);
 const LOCK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -81,11 +85,16 @@ struct Record {
     left: BTreeSet<String>,
     /// Undone, or reported as impossible to undo.
     done: bool,
+    /// Subagents of the turn whose changes were kept instead of merged.
+    #[serde(default)]
+    kept: BTreeSet<String>,
 }
 
 struct Change {
     old_mode: String,
     old_oid: String,
+    new_mode: String,
+    new_oid: String,
 }
 
 type Changes = BTreeMap<PathBuf, Change>;
@@ -190,7 +199,7 @@ pub async fn before_write(workspace: &Path, target: &Path) {
     .await;
 }
 
-async fn blocking<T: Send + 'static>(
+pub(super) async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     tokio::task::spawn_blocking(f)
@@ -230,6 +239,9 @@ fn begin_labelled(workspace: &Path, label: &str) -> Result<Turn, (String, bool)>
         started: now(),
         ..Record::default()
     };
+
+    // Before anything is pruned: the copies may hold what a crash left unsaved.
+    copy::recover(&store);
 
     let attempt = (|| -> Result<File, String> {
         for &old in &ids {
@@ -289,7 +301,11 @@ fn close_turn(workspace: &Path, id: u64) -> Result<(), String> {
 }
 
 fn record_write(workspace: &Path, id: u64, target: &Path) -> Result<(), String> {
-    let store = Store::open(workspace)?;
+    record_write_in(&Store::open(workspace)?, id, target)
+}
+
+fn record_write_in(store: &Store, id: u64, target: &Path) -> Result<(), String> {
+    let workspace = &store.workspace;
     let mut record = store.load(id);
     let Some(start) = record.start.clone().filter(|_| record.is_open()) else {
         return Err("the turn has no start snapshot".into());
@@ -484,6 +500,7 @@ impl Store {
             git_dir.join("objects"),
             git_dir.join("refs"),
             git_dir.join("info"),
+            history.join(copy::COPIES),
         ] {
             fs::create_dir_all(&dir).map_err(failed)?;
             // A link could lead to the user's repository or another workspace.
@@ -559,6 +576,18 @@ impl Store {
         index: Option<&Path>,
         input: &[u8],
     ) -> Result<(i32, Vec<u8>, String), String> {
+        self.run_in(&self.root, &self.workspace, args, index, input)
+    }
+
+    /// The same for another work tree and current directory.
+    fn run_in(
+        &self,
+        work_tree: &Path,
+        current_dir: &Path,
+        args: &[&str],
+        index: Option<&Path>,
+        input: &[u8],
+    ) -> Result<(i32, Vec<u8>, String), String> {
         let mut command = Command::new("git");
         for (name, _) in std::env::vars_os() {
             if name.as_encoded_bytes().starts_with(b"GIT_") {
@@ -569,9 +598,9 @@ impl Store {
             .arg("--git-dir")
             .arg(&self.git_dir)
             .arg("--work-tree")
-            .arg(&self.root)
+            .arg(work_tree)
             .args(args)
-            .current_dir(&self.workspace)
+            .current_dir(current_dir)
             // Keep the user's and the system's settings out, in old versions of git too.
             .env("HOME", &self.git_dir)
             .env("XDG_CONFIG_HOME", &self.git_dir)
@@ -808,7 +837,7 @@ impl Store {
         while let (Some(info), Some(path)) = (fields.next(), fields.next()) {
             let info = String::from_utf8_lossy(info);
             let info: Vec<&str> = info.trim_start_matches(':').split(' ').collect();
-            let [old_mode, _, old_oid, ..] = info[..] else {
+            let [old_mode, new_mode, old_oid, new_oid, ..] = info[..] else {
                 return Err("unexpected output from git diff-tree".into());
             };
             changes.insert(
@@ -816,6 +845,8 @@ impl Store {
                 Change {
                     old_mode: old_mode.into(),
                     old_oid: old_oid.into(),
+                    new_mode: new_mode.into(),
+                    new_oid: new_oid.into(),
                 },
             );
         }
@@ -1113,12 +1144,14 @@ impl Store {
             }
             let record = self.load(id);
             let empty = record.end.is_some() && record.end == record.start;
-            if kept < MAX_TURNS && !(empty && (record.left.is_empty() || record.done)) {
+            let useless = empty && record.kept.is_empty();
+            if kept < MAX_TURNS && !(useless && (record.left.is_empty() || record.done)) {
                 kept += 1;
                 continue;
             }
-            for name in ["start", "end", "backup"] {
-                let _ = self.git(&["update-ref", "-d", &turn_ref(id, name)]);
+            let refs = self.git(&["for-each-ref", "--format=%(refname)", &turn_ref(id, "")]);
+            for name in String::from_utf8_lossy(&refs.unwrap_or_default()).lines() {
+                let _ = self.git(&["update-ref", "-d", name]);
             }
             let _ = fs::remove_file(self.turn_file(id, "live"));
             let _ = fs::remove_file(self.turn_file(id, "json"));
@@ -1312,16 +1345,16 @@ fn write_file(path: &Path, content: &str) -> std::io::Result<()> {
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::tools::{Tool, ToolContext, WriteFileTool};
     use std::os::unix::fs::{symlink, PermissionsExt};
 
     /// A temporary workspace, deleted when dropped.
-    struct Dir(PathBuf);
+    pub struct Dir(pub PathBuf);
 
     impl Dir {
-        fn new() -> Self {
+        pub fn new() -> Self {
             let name = format!("codey-checkpoint-{}", uuid::Uuid::new_v4());
             let path = std::env::temp_dir().join(name).join("ws");
             fs::create_dir_all(&path).unwrap();
@@ -1332,22 +1365,22 @@ mod tests {
             Self(path.canonicalize().unwrap())
         }
 
-        fn write(&self, path: &str, content: impl AsRef<[u8]>) {
+        pub fn write(&self, path: &str, content: impl AsRef<[u8]>) {
             let path = self.0.join(path);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, content).unwrap();
         }
 
-        fn read(&self, path: &str) -> Option<String> {
+        pub fn read(&self, path: &str) -> Option<String> {
             fs::read_to_string(self.0.join(path)).ok()
         }
 
-        fn mode(&self, path: &str, mode: u32) {
+        pub fn mode(&self, path: &str, mode: u32) {
             fs::set_permissions(self.0.join(path), fs::Permissions::from_mode(mode)).unwrap();
         }
 
         /// Runs the user's git, as opposed to ours, in a subdirectory.
-        fn user_git(&self, dir: &str, args: &[&str]) -> String {
+        pub fn user_git(&self, dir: &str, args: &[&str]) -> String {
             let mut command = Command::new("git");
             for (name, _) in std::env::vars_os() {
                 if name.as_encoded_bytes().starts_with(b"GIT_") {
@@ -1371,7 +1404,7 @@ mod tests {
 
         /// Every file, link and directory below `dir` apart from our history:
         /// its mode, and its content or link target.
-        fn state(&self, dir: &str) -> BTreeMap<PathBuf, (u32, Vec<u8>)> {
+        pub fn state(&self, dir: &str) -> BTreeMap<PathBuf, (u32, Vec<u8>)> {
             walkdir::WalkDir::new(self.0.join(dir))
                 .into_iter()
                 .filter_entry(|e| !e.path().ends_with(".codey"))
@@ -1391,28 +1424,28 @@ mod tests {
         }
 
         /// Runs a whole turn. The closure stands in for shell commands.
-        fn turn(&self, label: &str, work: impl FnOnce()) {
+        pub fn turn(&self, label: &str, work: impl FnOnce()) {
             let turn = begin(&self.0, label).unwrap();
             work();
             turn.finish().unwrap();
         }
 
-        async fn write_file(&self, path: &str, content: &str) {
+        pub async fn write_file(&self, path: &str, content: &str) {
             let args = serde_json::json!({"path": path, "content": content});
             let ctx = ToolContext::new(&self.0);
             WriteFileTool.execute(&args, &ctx).await.unwrap();
         }
 
-        fn undo(&self) -> String {
+        pub fn undo(&self) -> String {
             undo(&self.0, false).unwrap().message
         }
 
-        fn undo_error(&self) -> String {
+        pub fn undo_error(&self) -> String {
             undo(&self.0, false).unwrap_err()
         }
 
         /// Leaves a turn as a crash would: no end snapshot, and its lock gone.
-        fn crash(&self, mut turn: Turn) {
+        pub fn crash(&self, mut turn: Turn) {
             assert!(turn.release());
             std::mem::forget(turn);
         }

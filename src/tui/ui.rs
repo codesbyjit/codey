@@ -5,29 +5,158 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::tui::{App, Entry, PermissionPrompt};
+use crate::agent::SubagentStatus;
+use crate::tui::{AgentView, App, Entry, PermissionPrompt};
 
 pub fn draw(frame: &mut Frame, app: &App) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Min(3),
+            Constraint::Length(agents_height(app, frame.area().height)),
             Constraint::Length(3),
             Constraint::Length(1),
         ])
         .split(frame.area());
 
     draw_messages(frame, app, chunks[0]);
-    draw_input(frame, app, chunks[1]);
-    draw_status(frame, app, chunks[2]);
+    draw_agents(frame, app, chunks[1]);
+    draw_input(frame, app, chunks[2]);
+    draw_status(frame, app, chunks[3]);
 
     if app.show_help {
         draw_help(frame);
     }
 
     if let Some(prompt) = &app.permission {
-        draw_permission(frame, prompt);
+        draw_permission(frame, prompt, app.permission_queue.len());
     }
+}
+
+/// The subagents for the pane: first those at work, then the ones that ended last.
+fn agents_by_interest(app: &App) -> Vec<&AgentView> {
+    let (ended, mut agents): (Vec<_>, Vec<_>) = app
+        .agents
+        .iter()
+        .partition(|view| view.info.status.is_over());
+    agents.extend(ended.into_iter().rev());
+    agents
+}
+
+/// The rows of the pane: none without subagents, only the heading if all of them ended.
+fn agents_height(app: &App, screen: u16) -> u16 {
+    if !app.running || app.agents.is_empty() {
+        return 0;
+    }
+    if app.agents.iter().all(|view| view.info.status.is_over()) {
+        return 1;
+    }
+    let rows = app.agents.len().min(screen as usize / 3).max(1);
+    rows as u16 + 1
+}
+
+fn draw_agents(frame: &mut Frame, app: &App, area: Rect) {
+    if area.height == 0 {
+        return;
+    }
+    let agents = agents_by_interest(app);
+    let rows = agents.len().min(area.height as usize - 1);
+
+    let count = |status, asking| {
+        let agents = agents.iter().map(|view| &view.info);
+        agents
+            .filter(|info| info.status == status && app.is_asking(&info.id) == asking)
+            .count()
+    };
+    let counts = [
+        (count(SubagentStatus::Running, true), "asking you"),
+        (count(SubagentStatus::Running, false), "running"),
+        (count(SubagentStatus::Done, false), "done"),
+        (count(SubagentStatus::Failed, false), "failed"),
+        (count(SubagentStatus::Cancelled, false), "cancelled"),
+    ];
+    let counts = counts.iter().filter(|(n, _)| *n > 0);
+    let mut title = counts
+        .map(|(n, what)| format!("{n} {what}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if rows > 0 && rows < agents.len() {
+        title.push_str(&format!(" ({} not shown)", agents.len() - rows));
+    }
+
+    let mut lines = vec![Line::styled(
+        format!("── Subagents: {title} {}", "─".repeat(area.width as usize)),
+        Style::default().fg(Color::Blue),
+    )];
+    // The columns before the task take 40.
+    let rest = (area.width as usize).saturating_sub(40);
+    let task_width = rest * 2 / 5;
+    for view in &agents[..rows] {
+        let info = &view.info;
+        let (label, color) = match info.status {
+            SubagentStatus::Running if app.is_asking(&info.id) => ("permission?", Color::Yellow),
+            SubagentStatus::Running => (info.status.label(), Color::Cyan),
+            SubagentStatus::Done => (info.status.label(), Color::Green),
+            SubagentStatus::Failed => (info.status.label(), Color::Red),
+            SubagentStatus::Cancelled => (info.status.label(), Color::DarkGray),
+        };
+        // An ended one does nothing any more.
+        let activity = match info.status.is_over() {
+            true => "",
+            false => &view.activity,
+        };
+        let task = one_line(&info.task, task_width);
+        let padding = " ".repeat(task_width.saturating_sub(task.width()));
+        lines.push(Line::from(vec![
+            Span::raw(format!(" {:<16}", info.id)),
+            Span::styled(format!("{label:<12}"), Style::default().fg(color)),
+            Span::raw(format!("{:>8}  ", short_tokens(view.tokens))),
+            Span::raw(format!("{task}{padding}")),
+            Span::styled(
+                format!(" {}", one_line(activity, rest - task_width)),
+                Style::default().fg(Color::DarkGray),
+            ),
+        ]));
+    }
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn short_tokens(tokens: usize) -> String {
+    match tokens {
+        0..=999 => format!("~{tokens} tk"),
+        1_000..=99_999 => format!("~{:.1}k tk", tokens as f64 / 1000.0),
+        _ => format!("~{}k tk", tokens / 1000),
+    }
+}
+
+/// Text from a model on one line of at most `width` columns. Escapes what a terminal
+/// would hide or reorder.
+pub fn one_line(text: &str, width: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0;
+    let words = text.split_whitespace().enumerate();
+    let chars = words.flat_map(|(i, word)| {
+        let space = (i > 0).then_some(' ');
+        space.into_iter().chain(word.chars())
+    });
+    for c in chars {
+        let shown = match c {
+            '\'' | '"' | '\\' => c.to_string(),
+            _ => c.escape_debug().to_string(),
+        };
+        used += shown.width();
+        if used > width {
+            while !out.is_empty() && out.width() + 1 > width {
+                out.pop();
+            }
+            if width > 0 {
+                out.push('…');
+            }
+            break;
+        }
+        out.push_str(&shown);
+    }
+    out
 }
 
 /// The lines of the message pane, wrapped to its width so that they can be counted.
@@ -52,6 +181,9 @@ impl Rows {
         }
     }
 }
+
+/// The main conversation only keeps a short record of a subagent.
+const MAX_OUTCOME_LINES: usize = 8;
 
 fn draw_messages(frame: &mut Frame, app: &App, area: Rect) {
     let mut out = Rows {
@@ -93,6 +225,27 @@ fn draw_messages(frame: &mut Frame, app: &App, area: Rect) {
                 if out_lines.len() > cap {
                     let more = out_lines.len() - cap;
                     let note = format!("… {more} more lines (output truncated)");
+                    out.text("  ", &note, Color::DarkGray);
+                }
+            }
+            Entry::Subagent {
+                id,
+                task,
+                status,
+                outcome,
+            } => {
+                let color = match status {
+                    SubagentStatus::Failed => Color::Red,
+                    _ => Color::Yellow,
+                };
+                out.heading(&format!("Subagent ▸ {id}: {}", status.label()), color);
+                out.text("  ", &one_line(task, 200), Color::DarkGray);
+                let lines: Vec<&str> = outcome.lines().collect();
+                let shown = &lines[..lines.len().min(MAX_OUTCOME_LINES)];
+                out.text("  ", &shown.join("\n"), Color::Gray);
+                if lines.len() > shown.len() {
+                    let more = lines.len() - shown.len();
+                    let note = format!("… {more} more lines. /agents says where to find them.");
                     out.text("  ", &note, Color::DarkGray);
                 }
             }
@@ -246,7 +399,7 @@ CODEY COMMANDS
   /diff            show the last turn's diff
   /skills          list; /<name> runs a skill
   /review /test-fix  the built-in skills
-  /agents          subagents
+  /agents          subagents and their sessions
   /tools           available tools
   /mcp             MCP configuration
   /quit            exit
@@ -277,8 +430,8 @@ const PERMISSION_KEYS: [&str; 3] = ["y = allow once", "a = allow for this sessio
 const PERMISSION_WAIT: &str = "You may still be typing. Pause for a second, then answer here.";
 
 /// Draws the prompt with the answer keys pinned to the bottom. A description too
-/// long for the screen scrolls above them.
-fn draw_permission(frame: &mut Frame, prompt: &PermissionPrompt) {
+/// long for the screen scrolls above them. `waiting` more prompts come after this one.
+fn draw_permission(frame: &mut Frame, prompt: &PermissionPrompt, waiting: usize) {
     let screen = frame.area();
     let width = (screen.width / 5 * 4).max(60).min(screen.width);
     let inner_width = width.saturating_sub(2) as usize;
@@ -311,7 +464,11 @@ fn draw_permission(frame: &mut Frame, prompt: &PermissionPrompt) {
         .min(body.len().saturating_sub(body_rows));
     prompt.scroll.set(scroll);
 
-    let mut block = Block::default().title(" Confirm ").borders(Borders::ALL);
+    let title = match waiting {
+        0 => " Confirm ".to_string(),
+        n => format!(" Confirm ({n} more after this) "),
+    };
+    let mut block = Block::default().title(title).borders(Borders::ALL);
     if body_rows < body.len() {
         block = block.title_bottom(format!(
             " lines {}-{} of {}, Up/Down to scroll ",
@@ -393,7 +550,7 @@ mod tests {
     fn draw_prompt(width: u16, height: u16, prompt: &PermissionPrompt) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
-            .draw(|frame| draw_permission(frame, prompt))
+            .draw(|frame| draw_permission(frame, prompt, 0))
             .unwrap();
         terminal.backend().to_string()
     }
@@ -401,6 +558,7 @@ mod tests {
     fn prompt(description: &str) -> PermissionPrompt {
         PermissionPrompt {
             description: description.into(),
+            agent: None,
             responder: tokio::sync::oneshot::channel().0,
             scroll: Cell::new(0),
             guard: open_guard(),
@@ -539,6 +697,114 @@ mod tests {
             screen.contains("/btw") && screen.contains("/quit"),
             "{screen}"
         );
+    }
+
+    fn draw_at(app: &App, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| draw(frame, app)).unwrap();
+        terminal.backend().to_string()
+    }
+
+    #[test]
+    fn eight_subagents_fit_on_a_small_terminal() {
+        use crate::agent::AgentEvent;
+        use crate::tui::testing::{ended, started, sub, sub_run};
+        use crate::tui::{handle_event, testing};
+        let mut app = testing::app();
+        app.running = true;
+        app.input = "/btw why".into();
+        app.cursor = app.input.len();
+        assert!(!draw_at(&app, 80, 24).contains("Subagents"));
+
+        let ids: Vec<String> = (0..8).map(|i| format!("reviewer-abcde{i}")).collect();
+        for id in &ids {
+            handle_event(&mut app, started(id, id));
+            handle_event(
+                &mut app,
+                sub(id, crate::agent::SubagentEvent::Tokens(123_456)),
+            );
+        }
+        handle_event(&mut app, ended(&ids[0], SubagentStatus::Failed));
+        handle_event(&mut app, ended(&ids[1], SubagentStatus::Done));
+        let (responder, _reply) = tokio::sync::oneshot::channel();
+        let description = "run it?".into();
+        let ask = AgentEvent::PermissionRequest {
+            description,
+            responder,
+        };
+        handle_event(&mut app, sub_run(&ids[2], ask));
+        let summary = r#"{"path": "src/main.rs"}"#.to_string();
+        let call = AgentEvent::ToolCall {
+            id: "1".into(),
+            name: "read_file".into(),
+            summary,
+        };
+        handle_event(&mut app, sub_run(&ids[3], call));
+        app.push_system("the newest line");
+        // The prompt would cover the middle of the screen.
+        let prompt = app.permission.take().unwrap();
+        app.permission_queue.push_back(prompt);
+
+        let screen = draw_at(&app, 80, 24);
+        for text in [
+            "1 asking you, 5 running, 1 done, 1 failed",
+            "permission?",
+            "read_file src/main.rs",
+            "the task of",
+            "~123k tk",
+            "the newest line",
+            "> /btw why",
+        ] {
+            assert!(screen.contains(text), "{text}\n{screen}");
+        }
+        for id in &ids {
+            assert!(screen.contains(&format!(" {id} ")), "{id}\n{screen}");
+        }
+
+        // With less room, those at work come first.
+        let screen = draw_at(&app, 80, 15);
+        assert!(screen.contains("(3 not shown)"), "{screen}");
+        assert!(screen.contains("permission?") && screen.contains("the newest line"));
+        for (width, height) in [(20, 8), (1, 1), (45, 10)] {
+            draw_at(&app, width, height);
+        }
+
+        app.permission_queue.clear();
+        for id in &ids[2..] {
+            handle_event(&mut app, ended(id, SubagentStatus::Done));
+        }
+        assert_eq!(agents_height(&app, 24), 1);
+        assert!(draw_at(&app, 80, 24).contains("Subagents: 7 done, 1 failed"));
+        app.running = false;
+        assert!(!draw_at(&app, 80, 24).contains("Subagents:"));
+    }
+
+    #[test]
+    fn a_delegation_leaves_a_short_record() {
+        use crate::tui::{handle_event, testing};
+        let mut app = testing::app();
+        handle_event(&mut app, testing::started("coder-1", "x"));
+        handle_event(&mut app, testing::ended("coder-1", SubagentStatus::Done));
+        if let Some(Entry::Subagent { outcome, .. }) = app.entries.last_mut() {
+            *outcome = (0..50).map(|i| format!("line{i}.\n")).collect();
+        }
+        let screen = draw_at(&app, 80, 24);
+        for text in ["coder-1: done", "the task of coder-1", "line7.", "42 more"] {
+            assert!(screen.contains(text), "{text}\n{screen}");
+        }
+        assert!(!screen.contains("line8."));
+    }
+
+    #[test]
+    fn text_from_a_model_stays_on_its_line() {
+        assert_eq!(one_line("a\n\tb  c", 9), "a b c");
+        assert_eq!(one_line("é\u{202e}x\u{1b}[", 99), "é\\u{202e}x\\u{1b}[");
+        assert_eq!(one_line("日本語", 6), "日本語");
+        assert_eq!(one_line("日本語", 5), "日本…");
+        assert_eq!(one_line("abc", 0), "");
+        for width in 0..12 {
+            assert!(one_line("a bb 日本語 \u{7}\u{7} dddd", width).width() <= width);
+        }
     }
 
     #[test]

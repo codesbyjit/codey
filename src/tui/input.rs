@@ -110,6 +110,7 @@ fn handle_permission_key(app: &mut App, mut prompt: PermissionPrompt, key: KeyEv
                         ApprovalReply::Deny => "ready".into(),
                         _ => "running…".into(),
                     };
+                    app.show_next_permission();
                     return;
                 }
             }
@@ -263,6 +264,7 @@ mod tests {
         app.permission = Some(PermissionPrompt {
             description: "run it?".into(),
             responder,
+            agent: None,
             scroll: Default::default(),
             guard: TypingGuard::default(),
         });

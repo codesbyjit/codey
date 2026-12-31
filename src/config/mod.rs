@@ -274,12 +274,9 @@ pub fn config_display_path() -> String {
         .unwrap_or_else(|| "~/.config/codey/config.toml".into())
 }
 
+/// Creates the directory `path` and the ones above it.
 pub fn ensure_dir(path: &Path) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating dir {}", parent.display()))?;
-    }
-    Ok(())
+    std::fs::create_dir_all(path).with_context(|| format!("creating dir {}", path.display()))
 }
 
 #[cfg(test)]

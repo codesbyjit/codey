@@ -1,9 +1,10 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use tokio::sync::oneshot;
 
-use crate::agent::{checkpoint, skills, subagent, AgentEvent};
+use crate::agent::{checkpoint, skills, subagent, AgentEvent, SubagentInfo, SubagentStatus};
 use crate::mcp;
+use crate::tui::ui::one_line;
 use crate::tui::App;
 
 // The message pane formats all lines for every frame.
@@ -65,7 +66,7 @@ pub fn handle_command(app: &mut App, raw: &str) -> bool {
 
         "/new" => {
             let n = app.sessions.new_session() + 1;
-            let _ = app.sessions.save_all();
+            app.save_sessions();
             app.start_over(format!("Started session {n}."));
         }
 
@@ -90,7 +91,7 @@ pub fn handle_command(app: &mut App, raw: &str) -> bool {
                     if num == 0 {
                         app.push_system("Session numbers start at 1.".to_string());
                     } else if app.sessions.switch_to(num - 1) {
-                        let _ = app.sessions.save_all();
+                        app.save_sessions();
                         app.start_over(format!("Switched to session {num}."));
                     } else {
                         app.push_system(format!("Session {num} does not exist."));
@@ -105,7 +106,7 @@ pub fn handle_command(app: &mut App, raw: &str) -> bool {
 
         "/prev" => {
             if app.sessions.previous() {
-                let _ = app.sessions.save_all();
+                app.save_sessions();
                 app.start_over(format!(
                     "Switched to session {}.",
                     app.sessions.current_index() + 1
@@ -117,7 +118,7 @@ pub fn handle_command(app: &mut App, raw: &str) -> bool {
 
         "/next" => {
             if app.sessions.next() {
-                let _ = app.sessions.save_all();
+                app.save_sessions();
                 app.start_over(format!(
                     "Switched to session {}.",
                     app.sessions.current_index() + 1
@@ -130,7 +131,7 @@ pub fn handle_command(app: &mut App, raw: &str) -> bool {
         "/model" => {
             if let Some(name) = rest.first() {
                 app.sessions.current_mut().set_model((*name).to_string());
-                let _ = app.sessions.current().save();
+                app.save_sessions();
                 app.push_system(format!("Model set to `{name}`."));
             } else {
                 app.push_system(format!("Current model: {}", app.sessions.current().model()));
@@ -167,7 +168,7 @@ pub fn handle_command(app: &mut App, raw: &str) -> bool {
 
         "/clear" => {
             app.sessions.current_mut().clear();
-            let _ = app.sessions.current().save();
+            app.save_sessions();
             app.start_over("Context cleared.".to_string());
         }
 
@@ -217,6 +218,8 @@ pub fn handle_command(app: &mut App, raw: &str) -> bool {
             for agent in subagent::builtin_subagents() {
                 out.push_str(&format!("  • {} — {}\n", agent.name, agent.purpose));
             }
+            out.push('\n');
+            out.push_str(&subagent_runs(app));
             app.push_system(out);
         }
 
@@ -268,6 +271,51 @@ pub fn handle_command(app: &mut App, raw: &str) -> bool {
         }
     }
     true
+}
+
+/// The subagent runs of this session, from its files and from the run in progress.
+fn subagent_runs(app: &App) -> String {
+    let saved = app.sessions.current().subagent_runs();
+    let mut runs: Vec<(SubagentInfo, Option<PathBuf>)> = saved
+        .into_iter()
+        .map(|run| (run.info, Some(run.file)))
+        .collect();
+    // What the app knows is newer, and it is there even if nothing can be saved.
+    let mut known = Vec::new();
+    for view in &app.agents {
+        known.push(&view.info.id);
+        match runs.iter_mut().find(|(info, _)| info.id == view.info.id) {
+            Some((info, _)) => *info = view.info.clone(),
+            None => runs.push((view.info.clone(), None)),
+        }
+    }
+    if runs.is_empty() {
+        return "This session has used none so far.".into();
+    }
+    let mut out = String::from("Used in this session, oldest first:\n");
+    for (info, file) in &runs {
+        let status = match info.status {
+            _ if app.is_asking(&info.id) => "waiting for permission",
+            // Codey ended before the subagent did.
+            SubagentStatus::Running if !known.contains(&&info.id) => "interrupted",
+            status => status.label(),
+        };
+        let read_only = if info.read_only { ", read-only" } else { "" };
+        out.push_str(&format!(
+            "  • {} ({status}{read_only}): {}\n",
+            info.id,
+            one_line(&info.task, 100)
+        ));
+        if let (true, Some(changes)) = (status != "running", &info.changes) {
+            let show = subagent::show_changes(changes);
+            out.push_str(&format!("      changes not merged, if any: {show}\n"));
+        }
+        match file {
+            Some(file) => out.push_str(&format!("      session: {}\n", file.display())),
+            None => out.push_str("      session: not saved\n"),
+        }
+    }
+    out
 }
 
 /// Runs `/undo` or `/diff` in the background. The job returns the text to show and
@@ -460,6 +508,52 @@ mod tests {
         assert!(handle_command(&mut app, "/help") && app.show_help);
         assert!(handle_command(&mut app, "/cancel") && !app.running);
         assert!(handle_command(&mut app, "/quit") && app.should_quit);
+    }
+
+    #[test]
+    fn agents_lists_the_runs_of_this_session() {
+        let root = std::env::temp_dir().join(format!("codey-agents-{}", uuid::Uuid::new_v4()));
+        let mut app = testing::app();
+        let list = |app: &mut App| {
+            handle_command(app, "/agents");
+            let Some(Entry::System(list)) = app.entries.pop() else {
+                panic!("no list");
+            };
+            list
+        };
+        assert!(list(&mut app).contains("has used none so far"));
+
+        let session = app.sessions.current_mut();
+        session.set_store(&root);
+        let mut ids = Vec::new();
+        for (status, changes) in [
+            (SubagentStatus::Done, None),
+            (SubagentStatus::Failed, Some("refs/codey/1/x".to_string())),
+            (SubagentStatus::Running, None),
+        ] {
+            let mut run = session.for_subagent("coder", "fix\nit", false);
+            let info = run.subagent_mut().unwrap();
+            (info.status, info.changes) = (status, changes);
+            ids.push(info.id.clone());
+            run.save().unwrap();
+        }
+        crate::tui::handle_event(&mut app, testing::started("tester-1", "x"));
+        let text = list(&mut app);
+        std::fs::remove_dir_all(&root).unwrap();
+        for expected in [
+            format!("{} (done): fix it", ids[0]),
+            format!("{} (failed): fix it", ids[1]),
+            "git show refs/codey/1/x".into(),
+            // Codey crashed.
+            format!("{} (interrupted): fix it", ids[2]),
+            "tester-1 (running): the task".into(),
+            "session: not saved".into(),
+        ] {
+            assert!(text.contains(&expected), "{expected}\n{text}");
+        }
+        let files = text.matches(root.to_str().unwrap()).count();
+        assert_eq!(files, 3, "{text}");
+        assert_eq!(text.matches("not merged").count(), 1);
     }
 
     #[test]

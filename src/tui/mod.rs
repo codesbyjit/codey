@@ -3,6 +3,7 @@ pub mod input;
 pub mod ui;
 
 use std::cell::Cell;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
@@ -25,6 +26,7 @@ use crate::agent::context::NOTE_PREFIX;
 use crate::agent::skills::{self, Skill};
 use crate::agent::{self, AgentEvent, ApprovalReply, Limits, Session};
 use crate::agent::{checkpoint, compact, side_query, subagent};
+use crate::agent::{SubagentEvent, SubagentInfo, SubagentStatus};
 use crate::config::{Config, ConfirmationMode};
 use crate::mcp;
 use crate::provider::Provider;
@@ -39,6 +41,14 @@ pub enum Entry {
         summary: String,
         output: String,
         is_error: bool,
+    },
+    /// Takes the place of the tool call that started the subagent.
+    Subagent {
+        id: String,
+        task: String,
+        status: SubagentStatus,
+        /// What the main agent got from it.
+        outcome: String,
     },
     System(String),
     Error(String),
@@ -64,8 +74,20 @@ pub struct PendingCompaction {
     _task: AbortOnDropHandle<()>,
 }
 
+/// What is known about a subagent of the current or the latest run.
+pub struct AgentView {
+    pub info: SubagentInfo,
+    pub tokens: usize,
+    /// What it did last, for one line.
+    pub activity: String,
+    /// The answer it is writing.
+    text: String,
+}
+
 pub struct PermissionPrompt {
     pub description: String,
+    /// The subagent that asks, if it isn't the main agent.
+    pub agent: Option<String>,
     pub responder: tokio::sync::oneshot::Sender<ApprovalReply>,
     /// First visible line of the description. Drawing clamps it to the text.
     pub scroll: Cell<usize>,
@@ -102,16 +124,22 @@ pub struct App {
     pub agent_task: Option<JoinHandle<()>>,
     /// Set while `/undo` or `/diff` works. Yields the undone turn, if any.
     pub history_rx: Option<oneshot::Receiver<Option<String>>>,
+    /// The prompt on screen, and those that come after it.
     pub permission: Option<PermissionPrompt>,
+    pub permission_queue: VecDeque<PermissionPrompt>,
 
     pub active_subagents: Arc<AtomicUsize>,
-    pub last_tool_index: Option<usize>,
+    pub agents: Vec<AgentView>,
+    /// The entries of the tool calls that wait for their results, by call ID.
+    pub open_calls: HashMap<String, usize>,
     /// The entry that the answer being streamed goes to.
     pub answer_index: Option<usize>,
     /// First entry of a run that isn't in the session: one in progress or cancelled.
     pub run_start: Option<usize>,
     pub side: Option<PendingSide>,
     pub compaction: Option<PendingCompaction>,
+    /// Whether the user knows that sessions can't be saved.
+    pub save_failed: bool,
 }
 
 impl App {
@@ -150,12 +178,15 @@ impl App {
             agent_task: None,
             history_rx: None,
             permission: None,
+            permission_queue: VecDeque::new(),
             active_subagents: Arc::new(AtomicUsize::new(0)),
-            last_tool_index: None,
+            agents: Vec::new(),
+            open_calls: HashMap::new(),
             answer_index: None,
             run_start: None,
             side: None,
             compaction: None,
+            save_failed: false,
         };
         app.push_system(format!(
             "Welcome to Codey. Type /help for commands. Workspace: {}",
@@ -177,12 +208,76 @@ impl App {
     /// to the old one, so it goes too.
     pub fn start_over(&mut self, message: String) {
         self.entries.clear();
-        self.last_tool_index = None;
+        self.agents.clear();
+        self.open_calls.clear();
         self.answer_index = None;
         self.run_start = None;
         self.push_system(message);
         if self.side.take().is_some() {
             self.push_system("The unanswered /btw question was dropped.");
+        }
+    }
+
+    /// Saves the sessions that changed.
+    pub fn save_sessions(&mut self) {
+        if let Err(e) = self.sessions.save_changed() {
+            self.report_save_failure(&format!("{e:#}"));
+        }
+    }
+
+    fn report_save_failure(&mut self, reason: &str) {
+        if !std::mem::replace(&mut self.save_failed, true) {
+            self.push_system(format!(
+                "Sessions can't be saved, so they will be lost when Codey exits: {reason}"
+            ));
+        }
+    }
+
+    /// Whether a prompt of this subagent waits for an answer.
+    pub fn is_asking(&self, agent: &str) -> bool {
+        let prompts = self.permission.iter().chain(&self.permission_queue);
+        prompts
+            .filter_map(|prompt| prompt.agent.as_deref())
+            .any(|id| id == agent)
+    }
+
+    /// Call when the prompt on screen is done with. The next one has a typing guard of
+    /// its own, which starts when it is drawn.
+    pub fn show_next_permission(&mut self) {
+        self.permission = self.permission_queue.pop_front();
+        if self.permission.is_some() {
+            self.status = "awaiting permission…".into();
+        }
+    }
+
+    /// Drops the prompts of agents that are gone.
+    fn drop_dead_permissions(&mut self) {
+        let is_dead = |prompt: &PermissionPrompt| prompt.responder.is_closed();
+        self.permission_queue.retain(|prompt| !is_dead(prompt));
+        if self.permission.as_ref().is_some_and(is_dead) {
+            if self.running {
+                self.status = "running…".into();
+            }
+            self.show_next_permission();
+        }
+    }
+
+    fn agent_mut(&mut self, id: &str) -> Option<&mut AgentView> {
+        self.agents.iter_mut().find(|view| view.info.id == id)
+    }
+
+    /// Updates a subagent's state in the pane and in the conversation.
+    fn update_agent(&mut self, info: SubagentInfo) {
+        for entry in self.entries.iter_mut().rev() {
+            if let Entry::Subagent { id, status, .. } = entry {
+                if *id == info.id {
+                    *status = info.status;
+                    break;
+                }
+            }
+        }
+        if let Some(view) = self.agent_mut(&info.id) {
+            view.info = info;
         }
     }
 }
@@ -206,12 +301,22 @@ pub async fn run() -> anyhow::Result<()> {
     if mcp_count > 0 {
         app.push_system(format!("Loaded {mcp_count} MCP server definition(s)."));
     }
+    let session = app.sessions.current();
+    if !session.context().is_empty() {
+        app.push_system(format!(
+            "Going on with session {}, \"{}\". /new starts a new one.",
+            app.sessions.current_index() + 1,
+            session.title()
+        ));
+    }
 
     let mut terminal = setup_terminal()?;
     let result = app_loop(&mut terminal, &mut app).await;
     restore_terminal(&mut terminal)?;
 
-    let _ = app.sessions.save_all();
+    if let (Err(e), false) = (app.sessions.save_changed(), app.save_failed) {
+        eprintln!("The sessions could not be saved: {e:#}");
+    }
     result
 }
 
@@ -239,6 +344,7 @@ async fn app_loop(
     app: &mut App,
 ) -> anyhow::Result<()> {
     loop {
+        app.drop_dead_permissions();
         terminal.draw(|frame| ui::draw(frame, app))?;
         if let Some(prompt) = app.permission.as_mut() {
             prompt.guard.drawn(Instant::now());
@@ -246,7 +352,15 @@ async fn app_loop(
 
         if app.should_quit {
             if app.running {
+                let task = app.agent_task.take();
                 cancel_run(app);
+                if let Some(task) = task {
+                    // Let subagents save what they have.
+                    task.abort();
+                    let limit = std::time::Duration::from_secs(2);
+                    let _ = tokio::time::timeout(limit, task).await;
+                    checkpoint::copy::wait_for_dropped().await;
+                }
             }
             break;
         }
@@ -259,11 +373,11 @@ async fn app_loop(
         }
         if let Some(session) = finished {
             finish_run(app, session);
-            let _ = app.sessions.current().save();
+            app.save_sessions();
         }
         collect_side_answer(app);
         if collect_compaction(app) {
-            let _ = app.sessions.current().save();
+            app.save_sessions();
         }
 
         if let Some(rx) = app.history_rx.as_mut() {
@@ -274,7 +388,7 @@ async fn app_loop(
             }
             if let Ok(Some(label)) = result {
                 note_undo(app.sessions.current_mut(), &label);
-                let _ = app.sessions.current().save();
+                app.save_sessions();
             }
         }
 
@@ -330,13 +444,14 @@ fn handle_event(app: &mut App, event: AgentEvent) {
             }
         }
         AgentEvent::ClearAssistant => {
-            // No other index needs to move: a tool call ends the answer before it, so
-            // a call that is still waiting for its result is always above the answer.
             if let Some(index) = app.answer_index.take() {
                 app.entries.remove(index);
+                for call in app.open_calls.values_mut().filter(|i| **i > index) {
+                    *call -= 1;
+                }
             }
         }
-        AgentEvent::ToolCall { name, summary } => {
+        AgentEvent::ToolCall { id, name, summary } => {
             app.answer_index = None;
             app.entries.push(Entry::Tool {
                 name,
@@ -344,30 +459,32 @@ fn handle_event(app: &mut App, event: AgentEvent) {
                 output: String::new(),
                 is_error: false,
             });
-            app.last_tool_index = Some(app.entries.len() - 1);
+            app.open_calls.insert(id, app.entries.len() - 1);
         }
         AgentEvent::ToolResult {
+            id,
             name,
             output,
             is_error,
         } => {
             app.answer_index = None;
-            let index = app.last_tool_index.take();
-            if let Some(Entry::Tool {
-                output: o,
-                is_error: e,
-                ..
-            }) = index.and_then(|i| app.entries.get_mut(i))
-            {
-                *o = output;
-                *e = is_error;
-            } else {
-                app.entries.push(Entry::Tool {
+            let index = app.open_calls.remove(&id);
+            match index.and_then(|i| app.entries.get_mut(i)) {
+                Some(Entry::Tool {
+                    output: o,
+                    is_error: e,
+                    ..
+                }) => {
+                    *o = output;
+                    *e = is_error;
+                }
+                Some(Entry::Subagent { outcome, .. }) => *outcome = output,
+                _ => app.entries.push(Entry::Tool {
                     name,
                     summary: String::new(),
                     output,
                     is_error,
-                });
+                }),
             }
         }
         AgentEvent::Error(s) => {
@@ -392,15 +509,129 @@ fn handle_event(app: &mut App, event: AgentEvent) {
         AgentEvent::PermissionRequest {
             description,
             responder,
-        } => {
-            app.permission = Some(PermissionPrompt {
-                description,
-                responder,
-                scroll: Cell::new(0),
-                guard: input::TypingGuard::default(),
+        } => ask_permission(app, None, description, responder),
+        AgentEvent::SaveFailed(reason) => app.report_save_failure(&reason),
+        AgentEvent::Subagent { id, event } => handle_subagent_event(app, &id, event),
+    }
+}
+
+fn handle_subagent_event(app: &mut App, id: &str, event: SubagentEvent) {
+    match event {
+        SubagentEvent::Started { info, call, .. } => {
+            let entry = Entry::Subagent {
+                id: info.id.clone(),
+                task: info.task.clone(),
+                status: info.status,
+                outcome: String::new(),
+            };
+            let index = app.open_calls.get(&call);
+            match index.and_then(|&i| app.entries.get_mut(i)) {
+                Some(call) => *call = entry,
+                None => app.entries.push(entry),
+            }
+            app.agents.push(AgentView {
+                info,
+                tokens: 0,
+                activity: "starting…".into(),
+                text: String::new(),
             });
-            app.status = "awaiting permission…".into();
         }
+        SubagentEvent::HasCopy { changes } => {
+            if let Some(view) = app.agent_mut(id) {
+                view.info.changes = Some(changes);
+            }
+        }
+        SubagentEvent::Tokens(tokens) => {
+            if let Some(view) = app.agent_mut(id) {
+                view.tokens = tokens;
+            }
+        }
+        SubagentEvent::Ended(info) => app.update_agent(info),
+        SubagentEvent::Run(event) => handle_subagent_run(app, id, *event),
+    }
+}
+
+/// Handles what a subagent's own run reports. None of it is a part of the conversation,
+/// apart from notices.
+fn handle_subagent_run(app: &mut App, id: &str, event: AgentEvent) {
+    match event {
+        AgentEvent::PermissionRequest {
+            description,
+            responder,
+        } => return ask_permission(app, Some(id), description, responder),
+        AgentEvent::Notice(text) => {
+            return app.push_system(format!("{id}: {}", text.replace('\t', "    ")))
+        }
+        _ => {}
+    }
+    let Some(view) = app.agent_mut(id) else {
+        return;
+    };
+    match event {
+        AgentEvent::Status(text) | AgentEvent::Error(text) => view.activity = text,
+        AgentEvent::AssistantText(text) => {
+            view.text.push_str(&text);
+            let line = view.text.lines().rfind(|line| !line.trim().is_empty());
+            view.activity = line.unwrap_or_default().trim().to_string();
+        }
+        AgentEvent::ClearAssistant => view.text.clear(),
+        AgentEvent::ToolCall { name, summary, .. } => {
+            view.text.clear();
+            view.activity = brief_call(&name, &summary);
+        }
+        AgentEvent::ToolResult {
+            name,
+            output,
+            is_error: true,
+            ..
+        } => {
+            view.activity = format!("{name} failed: {output}");
+        }
+        // The first are followed by something else. The others never come from a run.
+        AgentEvent::ToolResult { .. }
+        | AgentEvent::Finished(_)
+        | AgentEvent::Cancelled
+        | AgentEvent::UserMessage(_)
+        | AgentEvent::Notice(_)
+        | AgentEvent::PermissionRequest { .. }
+        | AgentEvent::SaveFailed(_)
+        | AgentEvent::Subagent { .. } => {}
+    }
+}
+
+/// A tool call for one line, with the argument that says most.
+pub fn brief_call(name: &str, summary: &str) -> String {
+    let arguments: serde_json::Value = serde_json::from_str(summary).unwrap_or_default();
+    let main = ["path", "command", "pattern"]
+        .iter()
+        .find_map(|key| arguments[key].as_str());
+    format!("{name} {}", main.unwrap_or_default())
+}
+
+fn ask_permission(
+    app: &mut App,
+    agent: Option<&str>,
+    mut description: String,
+    responder: oneshot::Sender<ApprovalReply>,
+) {
+    if let Some(id) = agent {
+        let view = app.agents.iter().find(|view| view.info.id == id);
+        let task = view.map_or(String::new(), |v| ui::one_line(&v.info.task, 100));
+        let copy = match view.is_some_and(|view| view.info.changes.is_some()) {
+            true => "It works in a copy of the workspace that is merged later.\n",
+            false => "",
+        };
+        description = format!("Subagent {id} is asking. Its task: {task}\n{copy}\n{description}");
+    }
+    app.permission_queue.push_back(PermissionPrompt {
+        description,
+        agent: agent.map(str::to_string),
+        responder,
+        scroll: Cell::new(0),
+        guard: input::TypingGuard::default(),
+    });
+    if app.permission.is_none() {
+        app.show_next_permission();
     }
 }
 
@@ -472,6 +703,20 @@ fn transcript(app: &App) -> Vec<String> {
                     output
                 };
                 format!("Codey used the tool `{name}` with {summary}\nResult: {output}")
+            }
+            Entry::Subagent {
+                id,
+                task,
+                status,
+                outcome,
+            } => {
+                let view = app.agents.iter().find(|view| view.info.id == *id);
+                let result = match view.filter(|_| outcome.is_empty()) {
+                    Some(view) => format!("Latest activity: {}", view.activity),
+                    None => format!("Result: {outcome}"),
+                };
+                let status = status.label();
+                format!("Codey delegated to the subagent {id} ({status}): {task}\n{result}")
             }
             Entry::System(_) | Entry::SideQuestion(_) | Entry::SideAnswer { .. } => continue,
         });
@@ -617,6 +862,7 @@ async fn submit_input(app: &mut App, raw: &str) {
 
     app.history.push(input.to_string());
     app.history_index = None;
+    app.agents.clear();
 
     app.run_start = Some(app.entries.len());
     app.entries.push(Entry::User(input.to_string()));
@@ -672,10 +918,26 @@ pub fn cancel_run(app: &mut App) {
     app.result_rx = None;
     app.running = false;
     app.permission = None;
-    app.last_tool_index = None;
+    app.permission_queue.clear();
+    app.open_calls.clear();
     app.answer_index = None;
     app.status = "ready".into();
-    app.push_system("Cancelled.");
+    let mut message = String::from("Cancelled.");
+    // They stop with the run, but what they say about it doesn't arrive here any more.
+    let stopped = app.agents.iter().map(|view| view.info.clone());
+    let stopped: Vec<_> = stopped.filter(|info| !info.status.is_over()).collect();
+    for mut info in stopped {
+        if let Some(changes) = &info.changes {
+            message.push_str(&format!(
+                "\nWhat subagent {} changed, if anything, is kept where it isn't merged: {}",
+                info.id,
+                subagent::show_changes(changes)
+            ));
+        }
+        info.status = SubagentStatus::Cancelled;
+        app.update_agent(info);
+    }
+    app.push_system(message);
 }
 
 #[cfg(test)]
@@ -705,6 +967,7 @@ pub(crate) mod testing {
 
     pub fn call(name: &str) -> AgentEvent {
         AgentEvent::ToolCall {
+            id: format!("id of {name}"),
             name: name.into(),
             summary: format!("args of {name}"),
         }
@@ -712,10 +975,46 @@ pub(crate) mod testing {
 
     pub fn result(name: &str) -> AgentEvent {
         AgentEvent::ToolResult {
+            id: format!("id of {name}"),
             name: name.into(),
             output: format!("output of {name}"),
             is_error: false,
         }
+    }
+
+    pub fn sub(id: &str, event: SubagentEvent) -> AgentEvent {
+        let id = id.into();
+        AgentEvent::Subagent { id, event }
+    }
+
+    pub fn sub_run(id: &str, event: AgentEvent) -> AgentEvent {
+        sub(id, SubagentEvent::Run(Box::new(event)))
+    }
+
+    pub fn info(id: &str, status: SubagentStatus) -> SubagentInfo {
+        SubagentInfo {
+            id: id.into(),
+            parent: String::new(),
+            agent: id.split('-').next().unwrap().into(),
+            task: format!("the task of {id}"),
+            read_only: false,
+            status,
+            changes: None,
+        }
+    }
+
+    /// `call` is the name of the tool call that started it.
+    pub fn started(id: &str, call: &str) -> AgentEvent {
+        let event = SubagentEvent::Started {
+            info: info(id, SubagentStatus::Running),
+            call: format!("id of {call}"),
+            file: None,
+        };
+        sub(id, event)
+    }
+
+    pub fn ended(id: &str, status: SubagentStatus) -> AgentEvent {
+        sub(id, SubagentEvent::Ended(info(id, status)))
     }
 }
 
@@ -737,7 +1036,7 @@ mod tests {
         assert!(last.content.contains("fix it"));
     }
 
-    use super::testing::{app, app_with, call, result, text};
+    use super::testing::{app, app_with, call, ended, result, started, sub, sub_run, text};
     use crate::agent::side_query::testing::FakeProvider;
 
     /// The entries as `kind:text`.
@@ -748,6 +1047,12 @@ mod tests {
                 Entry::User(t) => format!("user:{t}"),
                 Entry::Assistant(t) => format!("codey:{t}"),
                 Entry::Tool { name, output, .. } => format!("{name}:{output}"),
+                Entry::Subagent {
+                    id,
+                    status,
+                    outcome,
+                    ..
+                } => format!("{id} {}:{outcome}", status.label()),
                 Entry::System(t) => format!("system:{t}"),
                 Entry::Error(t) => format!("error:{t}"),
                 Entry::SideQuestion(q) => format!("btw:{q}"),
@@ -844,18 +1149,258 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn results_find_their_calls_whatever_comes_between() {
+        // Results in another order than the calls, a subagent, and a discarded answer.
+        let events = || {
+            let mut events = vec![
+                text("Let me look."),
+                AgentEvent::ClearAssistant,
+                call("one"),
+                call("delegate"),
+                call("two"),
+                call("three"),
+                started("coder-1", "delegate"),
+                sub_run("coder-1", text("not Codey's")),
+                sub_run("coder-1", call("one")),
+                sub_run("coder-1", result("one")),
+                result("three"),
+                sub_run("coder-1", AgentEvent::Finished("not Codey's".into())),
+                result("one"),
+                ended("coder-1", SubagentStatus::Done),
+                result("two"),
+                result("delegate"),
+            ];
+            events.extend([text("It is "), text("fine.")]);
+            events
+        };
+        for asked in 0..=events().len() {
+            for answered in asked..=events().len() {
+                let mut app = app();
+                for (i, event) in events().into_iter().enumerate() {
+                    if i == asked {
+                        app.entries.push(Entry::SideQuestion("why?".into()));
+                    }
+                    if i == answered {
+                        side_answer(&mut app);
+                    }
+                    handle_event(&mut app, event);
+                }
+                let mut run = shown(&app);
+                run.retain(|entry| !entry.starts_with("side:") && !entry.starts_with("btw:"));
+                assert_eq!(
+                    run,
+                    [
+                        "one:output of one",
+                        "coder-1 done:output of delegate",
+                        "two:output of two",
+                        "three:output of three",
+                        "codey:It is fine."
+                    ],
+                    "asked before event {asked}, answered before event {answered}"
+                );
+                assert!(app.open_calls.is_empty());
+            }
+        }
+    }
+
     #[test]
-    fn the_answer_after_a_subagents_answer_is_a_new_entry() {
+    fn an_answer_that_is_removed_moves_the_open_calls() {
         let mut app = app();
-        handle_event(&mut app, call("delegate_subagent"));
-        handle_event(&mut app, text("from the subagent"));
-        handle_event(&mut app, AgentEvent::Finished(String::new()));
-        handle_event(&mut app, result("delegate_subagent"));
-        handle_event(&mut app, text("from Codey"));
-        assert_eq!(
-            shown(&app)[1..],
-            ["codey:from the subagent", "codey:from Codey"]
+        handle_event(&mut app, text("stale"));
+        app.answer_index = Some(0);
+        app.entries.push(Entry::Tool {
+            name: "late".into(),
+            summary: String::new(),
+            output: String::new(),
+            is_error: false,
+        });
+        app.open_calls.insert("id of late".into(), 1);
+        handle_event(&mut app, AgentEvent::ClearAssistant);
+        handle_event(&mut app, result("late"));
+        assert_eq!(shown(&app), ["late:output of late"]);
+    }
+
+    #[test]
+    fn a_subagent_does_not_touch_the_main_run() {
+        let mut app = app();
+        app.running = true;
+        handle_event(&mut app, call("delegate"));
+        handle_event(&mut app, AgentEvent::Status("delegating".into()));
+        handle_event(&mut app, started("coder-1", "delegate"));
+        let view = |app: &App| {
+            let view = &app.agents[0];
+            (view.info.status, view.tokens, view.activity.clone())
+        };
+        for (event, activity) in [
+            (AgentEvent::Status("thinking…".into()), "thinking…"),
+            (text("First.\nSec"), "Sec"),
+            (text("ond."), "Second."),
+            (AgentEvent::ClearAssistant, "Second."),
+            (
+                AgentEvent::ToolCall {
+                    id: "x".into(),
+                    name: "read_file".into(),
+                    summary: "{\n  \"path\": \"src/a.rs\"\n}".into(),
+                },
+                "read_file src/a.rs",
+            ),
+            (AgentEvent::Error("no model".into()), "no model"),
+            (AgentEvent::Finished("done".into()), "no model"),
+        ] {
+            handle_event(&mut app, sub_run("coder-1", event));
+            assert_eq!(view(&app), (SubagentStatus::Running, 0, activity.into()));
+            assert_eq!(app.status, "delegating");
+            assert_eq!(shown(&app), ["coder-1 running:"]);
+        }
+        handle_event(&mut app, sub("coder-1", SubagentEvent::Tokens(1234)));
+        assert_eq!(view(&app).1, 1234);
+        let btw = transcript(&app);
+        assert!(btw.is_empty(), "{btw:?}");
+        app.run_start = Some(0);
+        assert!(transcript(&app)[0].contains("Latest activity: no model"));
+
+        handle_event(
+            &mut app,
+            sub_run("coder-1", AgentEvent::Notice("compacted".into())),
         );
+        handle_event(&mut app, ended("coder-1", SubagentStatus::Failed));
+        handle_event(&mut app, result("delegate"));
+        assert_eq!(
+            shown(&app),
+            [
+                "coder-1 failed:output of delegate",
+                "system:coder-1: compacted"
+            ]
+        );
+        assert!(transcript(&app)[0].contains("(failed)"));
+        assert!(transcript(&app)[0].contains("output of delegate"));
+    }
+
+    /// A permission request, and the receiver of its answer.
+    fn request(text: &str) -> (AgentEvent, oneshot::Receiver<ApprovalReply>) {
+        let (responder, reply) = oneshot::channel();
+        let description = text.into();
+        let event = AgentEvent::PermissionRequest {
+            description,
+            responder,
+        };
+        (event, reply)
+    }
+
+    #[test]
+    fn prompts_are_answered_one_after_the_other() {
+        let mut app = app();
+        app.running = true;
+        handle_event(&mut app, started("coder-1", "a"));
+        handle_event(&mut app, started("coder-2", "b"));
+        let (first, mut first_reply) = request("write one");
+        let (second, mut second_reply) = request("write two");
+        let (gone, gone_reply) = request("write three");
+        let (main, mut main_reply) = request("write four");
+        handle_event(&mut app, sub_run("coder-1", first));
+        handle_event(&mut app, sub_run("coder-2", second));
+        handle_event(&mut app, sub_run("coder-2", gone));
+        handle_event(&mut app, main);
+        assert!(app.is_asking("coder-1") && app.is_asking("coder-2"));
+
+        let mut now = Instant::now();
+        let mut answer = |app: &mut App, key: char, expected: &str| {
+            app.drop_dead_permissions();
+            let prompt = app.permission.as_mut().expect("a prompt");
+            assert!(prompt.description.ends_with(expected));
+            assert!(!prompt.guard.is_open(), "it starts closed: {expected}");
+            prompt.guard.drawn(now);
+            // The key that answered the one before, pressed twice.
+            handle_key(app, KeyCode::Char(key).into(), now);
+            now += input::TYPING_PAUSE;
+            let guard = &mut app.permission.as_mut().expect("still open").guard;
+            guard.no_key_waiting(now);
+            handle_key(app, KeyCode::Char(key).into(), now);
+        };
+        assert!(app
+            .permission
+            .as_ref()
+            .unwrap()
+            .description
+            .contains("coder-1"));
+        answer(&mut app, 'y', "write one");
+        assert_eq!(first_reply.try_recv(), Ok(ApprovalReply::AllowOnce));
+        assert!(!app.is_asking("coder-1"));
+
+        assert!(second_reply.try_recv().is_err());
+        assert!(app
+            .permission
+            .as_ref()
+            .unwrap()
+            .description
+            .contains("coder-2"));
+        drop(gone_reply);
+        answer(&mut app, 'n', "write two");
+        assert_eq!(second_reply.try_recv(), Ok(ApprovalReply::Deny));
+
+        // The third one is skipped: nobody waits for its answer.
+        answer(&mut app, 'a', "write four");
+        assert_eq!(main_reply.try_recv(), Ok(ApprovalReply::AllowForSession));
+        assert!(app.permission.is_none() && app.permission_queue.is_empty());
+        assert_eq!(app.input, "yna");
+    }
+
+    #[test]
+    fn a_prompt_on_screen_goes_away_with_its_agent() {
+        let mut app = app();
+        let (event, reply) = request("one");
+        handle_event(&mut app, event);
+        let (event, _second) = request("two");
+        handle_event(&mut app, event);
+        app.permission.as_mut().unwrap().guard.drawn(Instant::now());
+        drop(reply);
+        app.drop_dead_permissions();
+        let prompt = app.permission.as_ref().unwrap();
+        assert_eq!(prompt.description, "two");
+        assert!(!prompt.guard.is_open());
+    }
+
+    #[tokio::test]
+    async fn cancelling_stops_the_subagents_on_screen() {
+        let mut app = app();
+        app.running = true;
+        handle_event(&mut app, call("a"));
+        handle_event(&mut app, started("tester-1", "a"));
+        handle_event(&mut app, ended("tester-1", SubagentStatus::Done));
+        handle_event(&mut app, result("a"));
+        handle_event(&mut app, call("b"));
+        handle_event(&mut app, started("coder-1", "b"));
+        let changes = "refs/codey/1/coder-1".to_string();
+        handle_event(&mut app, sub("coder-1", SubagentEvent::HasCopy { changes }));
+        let (event, mut reply) = request("write");
+        handle_event(&mut app, sub_run("coder-1", event));
+        let (event, mut queued) = request("write more");
+        handle_event(&mut app, sub_run("coder-1", event));
+        cancel_run(&mut app);
+        for reply in [&mut reply, &mut queued] {
+            assert_eq!(reply.try_recv(), Err(TryRecvError::Closed));
+        }
+        assert!(app.permission.is_none() && app.open_calls.is_empty());
+        let shown = shown(&app);
+        assert_eq!(
+            shown[..2],
+            ["tester-1 done:output of a", "coder-1 cancelled:"]
+        );
+        assert!(shown[2].contains("git show refs/codey/1/coder-1"));
+        assert!(!shown[2].contains("tester-1"));
+    }
+
+    #[test]
+    fn a_failing_save_is_reported_once() {
+        let mut app = app();
+        app.sessions.current_mut().add_user_message("hello");
+        // Tests have no data directory.
+        app.save_sessions();
+        app.save_sessions();
+        handle_event(&mut app, AgentEvent::SaveFailed("again".into()));
+        assert_eq!(shown(&app).len(), 1);
+        assert!(shown(&app)[0].contains("can't be saved"));
     }
 
     #[tokio::test]
