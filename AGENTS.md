@@ -10,7 +10,7 @@ src/
   lib.rs               Library crate root; re-exports the public API.
   config/mod.rs        Config loading/saving, env + .env overrides, confirmation modes.
   provider/
-    types.rs           ChatMessage, ToolDefinition, FinishDecision, StreamDelta, ProviderError.
+    types.rs           ChatMessage, FinishDecision, ToolRequest, StreamDelta, ProviderError.
     mod.rs             Provider trait, create_provider, parse_decision, StreamingAnswerExtractor.
     openrouter.rs      OpenRouter / OpenAI-compatible HTTP + SSE streaming.
   tools/
@@ -22,7 +22,7 @@ src/
   agent/
     mod.rs             AgentEvent and SubagentEvent, MAX_ITERATIONS, DELEGATE_TOOL.
     approval.rs        Approval policy: decide() from mode, session allow rules, and tool call.
-    loop_.rs           The agent loop: stream → decide → tool/subagent → repeat.
+    loop_.rs           The agent loop: stream → decide → tools/subagents → repeat.
     checkpoint.rs      Per-turn snapshots in a shadow git repo; undo() and diff().
     checkpoint/copy.rs Workspace copies for subagents, and merging them back.
     confine.rs         Keeps tool paths inside such a copy.
@@ -49,7 +49,7 @@ docs/superpowers/specs/  Design specs (e.g. the Claude-like agent design).
 ```
 user ─▶ context ─▶ model ─▶ decision
                        ├─ final  → return answer
-                       └─ tool   → execute / delegate → context → model → …
+                       └─ tools  → execute / delegate → context → model → …
 ```
 
 - `agent::run_agent` (loop_.rs) is the heart. It runs on a background Tokio task and
@@ -76,6 +76,9 @@ user ─▶ context ─▶ model ─▶ decision
   model's JSON text protocol, so that it shows live.
 - **Decision parsing** (`parse_decision`) is forgiving: strict JSON, fenced ```json,
   first `{...}` object, XML `<tool_call>`, loose JSON, and plain prose (final).
+- **Batches**: a reply can have up to 8 calls and is one step. Neighboring read-only calls
+  run in parallel, 4 at a time; all others run alone. If one of those fails or is denied,
+  the rest is skipped. Each call gets one result, in call order.
 - **Permissions**: `approval::decide` applies `confirmation_mode` (`manual`,
   `auto-safe`, `auto-all`) and the session's allow rules. If it says ask, the loop
   sends a `PermissionRequest`; the TUI queues them and answers `y` (once), `a` (for
@@ -92,7 +95,8 @@ user ─▶ context ─▶ model ─▶ decision
 - **Context**: before each request, `AutoCompactor` compacts the session if system
   prompt and messages reach `compact_percent` of `context_window`. A `Digest`
   replaces the old messages; only its summary is written by the model.
-- **Resilience**: an empty/unusable model response is retried once before failing.
+- **Limits**: a run has `MAX_ITERATIONS` steps; the last request asks for the answer. An
+  empty model response is retried once.
 
 ## Config & secrets
 

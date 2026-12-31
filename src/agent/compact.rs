@@ -23,7 +23,7 @@ pub const TIME_LIMIT: Duration = Duration::from_secs(180);
 /// The share of what may be used that the latest messages keep.
 const TAIL_PERCENT: usize = 30;
 
-/// The same for the newest message alone. The model may not have seen it yet.
+/// The same for the newest messages, those that the model may not have seen yet.
 const NEWEST_PERCENT: usize = 60;
 
 /// Removing less than this isn't worth a call to the model.
@@ -214,6 +214,17 @@ pub async fn compact(
     overhead: usize,
     time_limit: Duration,
 ) -> Option<Report> {
+    compact_unseen(session, provider, overhead, time_limit, 1).await
+}
+
+/// `unseen` is how many of the newest messages the model hasn't seen yet.
+async fn compact_unseen(
+    session: &mut Session,
+    provider: &Arc<dyn Provider>,
+    overhead: usize,
+    time_limit: Duration,
+    unseen: usize,
+) -> Option<Report> {
     let context = session.context();
     let limits = context.limits();
     let limit = limits.compact_at();
@@ -230,7 +241,7 @@ pub async fn compact(
         .min(usable)
         .max(limit / 10)
         .max(MIN_PART_TOKENS);
-    let (removed, kept) = split(messages, tail, newest);
+    let (removed, kept) = split(messages, unseen, tail, newest);
 
     let size = |messages: &[ChatMessage]| -> usize {
         messages.iter().map(|m| tokens(&m.content)).sum::<usize>()
@@ -293,27 +304,36 @@ pub async fn compact(
     })
 }
 
-/// Divides the messages into those to remove and those to keep. The latest ones are
-/// kept up to `tail` tokens, and so is the current request, whatever its size. If the
-/// newest message alone is larger than `newest`, only its two ends are kept.
+/// Divides the messages into those to remove and those to keep. The current request is
+/// kept, whatever its size. So is each of the newest `unseen` messages, but if they have
+/// more than `newest` tokens together, only the two ends of the longest ones are. What is
+/// left of `tail` goes to the messages before them, the latest first.
 fn split(
     messages: &[ChatMessage],
+    unseen: usize,
     tail: usize,
     newest: usize,
 ) -> (Vec<&ChatMessage>, Vec<ChatMessage>) {
     let request = messages.iter().rposition(is_request);
-    let last = messages.len().saturating_sub(1);
-    let mut left = tail;
-    let mut start = messages.len();
-    for (i, message) in messages.iter().enumerate().rev() {
-        if Some(i) != request {
-            let size = tokens(&message.content);
-            if size > if i == last { newest } else { left } {
-                break;
+    let after_request = request.map_or(0, |i| i + 1);
+    let unseen = messages.len().saturating_sub(unseen).max(after_request);
+    let sizes = messages[unseen..].iter().map(|m| tokens(&m.content));
+    let sizes: Vec<usize> = sizes.collect();
+    let all: usize = sizes.iter().sum();
+
+    let mut start = unseen;
+    if all <= newest {
+        let mut left = tail.saturating_sub(all);
+        for (i, message) in messages[..unseen].iter().enumerate().rev() {
+            if Some(i) != request {
+                let size = tokens(&message.content);
+                if size > left {
+                    break;
+                }
+                left -= size;
             }
-            left = left.saturating_sub(size);
+            start = i;
         }
-        start = i;
     }
 
     let mut kept = Vec::new();
@@ -327,17 +347,32 @@ fn split(
         Some(request) => kept.push(messages[request].clone()),
         None => {}
     }
-    let mut end = start;
-    if start > last && !messages.is_empty() {
-        let mut message = messages[last].clone();
-        message.content = clip_to_tokens(&message.content, newest);
+    kept.extend_from_slice(&messages[start..unseen.max(start)]);
+    let max = common_size(&sizes, newest);
+    for message in &messages[unseen..] {
+        let mut message = message.clone();
+        message.content = clip_to_tokens(&message.content, max);
         kept.push(message);
-        end = last;
     }
-    kept.extend_from_slice(&messages[start..]);
-    let removed = messages[..end].iter().enumerate();
+    let removed = messages[..start].iter().enumerate();
     let removed = removed.filter(|(i, _)| Some(*i) != request);
     (removed.map(|(_, message)| message).collect(), kept)
+}
+
+/// The largest size at which all parts fit in the room once the longer ones are cut down
+/// to it, but never less than `MIN_PART_TOKENS`.
+fn common_size(sizes: &[usize], room: usize) -> usize {
+    let total = |max: usize| sizes.iter().map(|size| size.min(&max)).sum::<usize>();
+    let (mut max, mut too_much) = (MIN_PART_TOKENS, room + 1);
+    while max + 1 < too_much {
+        let middle = (max + too_much) / 2;
+        if total(middle) <= room {
+            max = middle;
+        } else {
+            too_much = middle;
+        }
+    }
+    max
 }
 
 const PERSONA: &str =
@@ -409,16 +444,8 @@ fn summary_request(
 /// Cuts the longest parts down to a common size at which all of them fit. Drops the
 /// oldest ones only if even short pieces of all parts would be too much.
 fn fit(parts: Vec<String>, room: usize) -> Vec<String> {
-    let total = |max: usize| parts.iter().map(|p| tokens(p).min(max)).sum::<usize>();
-    let (mut max, mut too_much) = (MIN_PART_TOKENS, room + 1);
-    while max + 1 < too_much {
-        let middle = (max + too_much) / 2;
-        if total(middle) <= room {
-            max = middle;
-        } else {
-            too_much = middle;
-        }
-    }
+    let sizes: Vec<usize> = parts.iter().map(|part| tokens(part)).collect();
+    let max = common_size(&sizes, room);
     let mut left = room;
     let mut fitting: Vec<String> = parts
         .iter()
@@ -442,6 +469,8 @@ pub struct AutoCompactor {
     what: &'static str,
     /// After a compaction that didn't help enough, the size at which to try again.
     retry_at: usize,
+    /// How many messages the session had at the last request.
+    seen: Option<usize>,
 }
 
 impl AutoCompactor {
@@ -454,18 +483,28 @@ impl AutoCompactor {
                 _ => "A subagent's conversation",
             },
             retry_at: 0,
+            seen: None,
         }
     }
 
-    /// Compacts the session if the next request would reach the limit.
+    /// Compacts the session if the next request would reach the limit. Call this before
+    /// each request: what was added since the last call is new to the model.
     pub async fn run_if_due(&mut self, session: &mut Session, events: &EventSink) {
+        let len = session.context().len();
+        let unseen = self.seen.map_or(1, |seen| len.saturating_sub(seen).max(1));
+        self.compact_if_due(session, events, unseen).await;
+        self.seen = Some(session.context().len());
+    }
+
+    async fn compact_if_due(&mut self, session: &mut Session, events: &EventSink, unseen: usize) {
         let limit = session.context().limits().compact_at();
         let size = self.overhead + session.context().estimated_tokens();
         if size < limit || size < self.retry_at {
             return;
         }
         let _ = events.send(AgentEvent::Status("compacting the conversation…".into()));
-        let report = compact(session, &self.provider, self.overhead, TIME_LIMIT).await;
+        let provider = &self.provider;
+        let report = compact_unseen(session, provider, self.overhead, TIME_LIMIT, unseen).await;
         let size = self.overhead + session.context().estimated_tokens();
         self.retry_at = size + limit / 10;
 
@@ -642,7 +681,7 @@ mod tests {
         run_agent(
             session,
             &provider,
-            &registry,
+            &Arc::new(registry),
             system,
             &events,
             mode,
@@ -701,6 +740,67 @@ mod tests {
         assert_eq!(notices.len(), 1);
         assert!(notices[0].starts_with("The conversation was compacted from ~12"));
         assert_eq!(session.title(), "fix the bug");
+    }
+
+    #[tokio::test]
+    async fn the_model_sees_every_result_of_a_batch() {
+        let batch = |sizes: &[usize]| {
+            let calls = sizes.iter().map(|size| {
+                let arguments = json!({"path": size.to_string()});
+                crate::provider::ToolRequest::new("read_file", arguments)
+            });
+            FinishDecision::ToolCalls(calls.collect())
+        };
+        // More than the usual share of the latest messages, but less than the limit.
+        let fitting = [1_300, 1_301, 1_302, 1_303];
+        // More than the window, all in all. The small ones stay whole.
+        let huge = [9_000, 100, 9_001, 9_002, 50, 9_003, 9_004, 9_005];
+        for (sizes, whole) in [(&fitting[..], 4), (&huge[..], 2)] {
+            let first = call("read_file", json!({"path": "5000"}));
+            let provider = Fake::new(&["sum"], vec![first, batch(sizes), done()]);
+            let mut session = session(LIMITS);
+            session.add_user_message("compare them");
+            run(&mut session, &provider, "system").await;
+            let requests = provider.requests.lock().unwrap();
+            let sent = &requests[2].messages;
+            assert!(size(sent) < LIMITS.compact_at(), "{}", size(sent));
+            assert_eq!(sent.len(), 3 + sizes.len());
+            assert!(sent[1].content.contains("- 5000\n"));
+            for (message, size) in sent[3..].iter().zip(sizes) {
+                let (arguments, _) = recorded_call(message).unwrap();
+                assert_eq!(arguments["path"], size.to_string());
+            }
+            let cut = |m: &&ChatMessage| m.content.contains("cut by Codey");
+            assert_eq!(sent[3..].iter().filter(cut).count(), sizes.len() - whole);
+        }
+    }
+
+    #[test]
+    fn unseen_messages_are_never_removed() {
+        for unseen in 0..12 {
+            for newest in [100, 1_000, 5_000] {
+                let mut session = Session::new();
+                for i in 0..5 {
+                    read(&mut session, &format!("old {i}"), &text(200));
+                }
+                session.add_user_message("request");
+                for i in 0..6 {
+                    read(&mut session, &format!("new {i}"), &text(300 * i));
+                }
+                let messages = session.context().messages();
+                let (removed, kept) = split(messages, unseen, 700, newest);
+                // Only the results that came after the request can be new.
+                let count = unseen.min(6);
+                let names = |m: &ChatMessage| m.content.split('"').nth(3).map(str::to_string);
+                let end = kept[kept.len() - count..].iter().map(names);
+                let expected = messages[messages.len() - count..].iter().map(names);
+                assert!(end.eq(expected), "{unseen} {newest}");
+                assert_eq!(removed.len() + kept.len(), messages.len());
+                let end = size(&kept[kept.len() - count..]);
+                assert!(end <= newest.max(count * MIN_PART_TOKENS), "{end}");
+                assert!(kept.iter().any(|m| m.content == "request"));
+            }
+        }
     }
 
     #[tokio::test]

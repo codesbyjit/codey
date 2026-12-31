@@ -188,7 +188,7 @@ impl<O: Write, E: Write> Printer<O, E> {
 async fn run_headless(prompt: &str) -> Result<(), Box<dyn std::error::Error>> {
     let config = codey::config::Config::load()?;
     let provider = create_provider(&config)?;
-    let registry = builtin_registry();
+    let registry = Arc::new(builtin_registry());
 
     let workspace = config.workspace_path();
     let instructions = instructions::discover_instructions(&workspace);

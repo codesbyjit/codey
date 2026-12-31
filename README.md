@@ -100,7 +100,8 @@ skill, in the TUI and as `codey "/<name> text"`. `/skills` lists them. Two are b
   of the failures, and runs it again, up to 3 times. It is told never to weaken a test.
 
 These limits are instructions, and a model can ignore them; `/undo` reverts the edits. Only
-the limit of 16 steps for each run is enforced.
+the limit of 16 steps for each run is enforced. A step is one reply of the model, which can
+have several tool calls.
 
 To add a skill, write `.codey/skills/<name>/SKILL.md` in the project, or
 `~/.config/codey/skills/<name>/SKILL.md` for all projects:
@@ -184,9 +185,11 @@ count as ignore rules, so files ignored in other ways are copied into the histor
 
 1. Your prompt and the system prompt (persona + tool definitions + AGENTS.md +
    skills) are sent to the model.
-2. The model returns either a **tool call** (`{"type":"tool",...}`) or a **final
-   answer** (`{"type":"final",...}`). Codey is tolerant: it also understands
-   Claude-style XML tool calls and plain prose.
+2. The model returns a **tool call** (`{"type":"tool",...}`), up to 8 of them
+   (`{"type":"tools","calls":[...]}`), or a **final answer** (`{"type":"final",...}`).
+   Codey is tolerant: it also understands Claude-style XML tool calls and plain prose.
+   Calls that only read run at the same time, up to 4 at once. All others run alone and in
+   order, and if one fails or is denied, those after it are skipped.
 3. Tool results are observed, and the loop continues until a final answer.
 4. The conversation is saved as a JSON session on disk. The TUI goes on with the one that
    was used last.

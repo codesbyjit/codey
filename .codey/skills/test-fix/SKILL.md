@@ -6,7 +6,7 @@ invoke-only: true
 Make the check pass by fixing the code. The text after `/test-fix` is a check command, or a file, directory or test to check. It may be empty.
 
 LIMITS
-- You have 16 steps. Each tool call is one, and so is the final answer. After 13 tool calls, stop and give the final answer.
+- You have 16 steps. A step is one reply: a tool call, several tool calls at once, or the final answer. After 13 steps, stop and give the final answer. Read several files in one step where you can.
 - At most 3 fix attempts. One attempt is your edits plus one run of the check.
 - Read files with read_file and search_files, not with shell commands: the user is asked about each new shell command.
 - Do the work yourself. Do not use delegate_subagent.

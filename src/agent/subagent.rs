@@ -124,10 +124,15 @@ impl Delegation {
     }
 }
 
-/// Whether a `delegate_subagent` call with these arguments can't change anything, so that
-/// it can run at the same time as others. False if the arguments are wrong.
+/// Whether a `delegate_subagent` call with these arguments can't change anything. False if
+/// the arguments are wrong.
 pub fn is_read_only(arguments: &Value) -> bool {
     Delegation::parse(arguments).is_ok_and(|delegation| delegation.read_only)
+}
+
+/// Whether a tool call can't change anything, so that it can run at the same time as others.
+pub fn is_read_only_call(tool: &str, arguments: &Value) -> bool {
+    READ_ONLY_TOOLS.contains(&tool) || tool == DELEGATE_TOOL && is_read_only(arguments)
 }
 
 /// One of the places for subagents that work at the same time.
@@ -317,7 +322,7 @@ pub async fn run_subagent(
             Box::pin(run_agent(
                 session,
                 parent.provider,
-                &crate::tools::builtin_registry(),
+                &Arc::new(crate::tools::builtin_registry()),
                 &system_prompt,
                 &events,
                 parent.confirmation_mode,

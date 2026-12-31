@@ -7,7 +7,7 @@ Find real problems in the code. The text after `/review` is the target. It may b
 
 LIMITS
 - Without `fix`, change nothing: no write_file, no edit_file, and no shell command that changes files or the repository.
-- You have 16 steps. Each tool call is one, and so is the final answer. After 13 tool calls, stop and give the final answer.
+- You have 16 steps. A step is one reply: a tool call, several tool calls at once, or the final answer. After 13 steps, stop and give the final answer. Read several files in one step where you can.
 - Read files with read_file and search_files, not with shell commands: the user is asked about each new shell command.
 - Do the work yourself. Do not use delegate_subagent.
 

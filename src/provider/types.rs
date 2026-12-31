@@ -63,7 +63,44 @@ pub struct ToolDefinition {
 pub enum FinishDecision {
     Final(String),
 
-    ToolCall { name: String, arguments: Value },
+    ToolCall {
+        name: String,
+        arguments: Value,
+    },
+
+    /// Several calls in one reply, in the order given, or one that couldn't be read.
+    ToolCalls(Vec<ToolRequest>),
+}
+
+/// A tool call as the model asked for it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolRequest {
+    pub name: String,
+    pub arguments: Value,
+    /// Why it can't be run, if it couldn't be read. Worded for the model.
+    pub problem: Option<String>,
+}
+
+impl ToolRequest {
+    pub fn new(name: impl Into<String>, arguments: Value) -> Self {
+        Self {
+            name: name.into(),
+            arguments,
+            problem: None,
+        }
+    }
+
+    pub fn unreadable(
+        name: Option<&str>,
+        arguments: Value,
+        problem: impl std::fmt::Display,
+    ) -> Self {
+        Self {
+            name: name.unwrap_or("unknown").into(),
+            arguments,
+            problem: Some(format!("This call was not run: {problem}")),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

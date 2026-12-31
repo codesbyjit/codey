@@ -134,6 +134,10 @@ pub async fn ask(
 
     let text = match completion.decision {
         FinishDecision::ToolCall { name, .. } => return Err(needs_tools(Some(&name))),
+        FinishDecision::ToolCalls(calls) => {
+            let wanted = calls.iter().find(|call| call.problem.is_none());
+            return Err(needs_tools(wanted.map(|call| call.name.as_str())));
+        }
         FinishDecision::Final(text) if text.trim() == completion.raw.trim() => undecoded(&text)?,
         FinishDecision::Final(text) => text,
     };
@@ -271,6 +275,8 @@ mod tests {
         for raw in [
             r#"{"type":"tool","tool":"write_file","arguments":{"path":"a","content":"x"}}"#,
             "<tool_call>write_file<arg_key>path</arg_key><arg_value>a</arg_value></tool_call>",
+            r#"{"type":"tools","calls":[{"tool":"a","arguments":{}},{"tool":"b","arguments":{}}]}"#,
+            r#"{"type":"tools","calls":[{"tool":"a","argum"#,
             // Cut off, so `parse_decision` can't make out the call.
             r#"{"type":"tool","tool":"write_file","arguments":{"path":"a","content":"x"#,
             "<tool_call>write_file<arg_key>path",

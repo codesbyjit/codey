@@ -886,7 +886,7 @@ async fn submit_input(app: &mut App, raw: &str) {
         let _ = agent::run_agent(
             &mut session,
             &provider,
-            registry.as_ref(),
+            &registry,
             &prompt,
             &tx,
             mode,
