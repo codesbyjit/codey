@@ -1,0 +1,60 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+@AGENTS.md
+
+AGENTS.md, imported above, covers the module layout, the agent loop, and how to add tools, providers, commands, skills, and subagents. This file adds commands, behavior that spans several files, and the places where the code doesn't do what AGENTS.md or README.md says.
+
+## Commands
+
+```sh
+cargo clippy --all-targets      # currently zero warnings
+cargo fmt --check               # currently clean, default rustfmt settings
+cargo test --lib                # every test is a unit test in the lib crate; no network or API key needed
+cargo test --lib tools::        # one module
+cargo test --lib provider::tests::parses_invoke_xml -- --exact    # one test
+cargo run                       # TUI
+cargo run -- "your task"        # headless, one task
+```
+
+Both run modes need an API key from `codey setup`, a `.env` file, or `CODEY_API_KEY`.
+
+To run the whole loop without a real model, set `CODEY_API_KEY` to any value and point `CODEY_BASE_URL` at a local server that answers POSTs with `data: {"choices":[{"delta":{"content":"..."}}]}` lines. Set `XDG_CONFIG_HOME` and `XDG_DATA_HOME` to a temporary directory so the developer's real config and sessions aren't touched.
+
+## Behavior that spans several files
+
+**The model protocol is plain text.** `build_body` (`provider/openrouter.rs`) never sends `req.tools`. The model learns about tools only from the system prompt, and replies with JSON text that `parse_decision` (`provider/mod.rs`) decodes. Three places have to change together when the reply format changes:
+
+1. `base_persona()` in `agent/prompt.rs` tells the model which format to use.
+2. The `try_*` chain in `parse_decision` decodes it. Order matters: JSON is tried before XML. Besides the formats AGENTS.md lists, it accepts `<invoke>`, `<tool_use>`, and `<|tool_call_start|>name(arg='x')<|tool_call_end|>`.
+3. `StreamingAnswerExtractor::current_answer` lists the markers that keep tool-call markup out of the live answer.
+
+**The system prompt is assembled in two places.** `run_headless` (`main.rs`) and `submit_input` (`tui/mod.rs`) each combine the tool definitions, `delegate_definition()`, AGENTS.md, and skills, so change both. Subagents get a shorter prompt from `run_subagent`, with tool names but no argument schemas, AGENTS.md, or skills.
+
+**Tools differ by mode.** Only the TUI calls `register_mcp_tools`. Headless runs and subagents use `builtin_registry()` alone.
+
+**`AgentEvent` has two consumers.** `handle_event` (`tui/mod.rs`) matches every variant, but the printer in `run_headless` ends in `_ => {}`, so it silently drops a new variant. Subagents send on their parent's channel, so their text, tool calls, and `Finished` events arrive in the same stream.
+
+**Sessions don't record the model's tool calls.** They hold user messages, tool results, and final answers. On the next step the model sees the result of `read_file` but not which path it asked for.
+
+**Each tool decides whether to ask permission.** The TUI asks when `Tool::requires_confirmation` returns true: always for `write_file` and `edit_file`, and for `run_command` when `is_dangerous` (`tools/shell.rs`) matches. `is_dangerous` returns early on a safe prefix, so `ls && rm -rf x` runs without asking. Headless mode never asks, so `cargo run -- "..."` from this directory can edit this repo or run any command unprompted. Tools aren't confined to the workspace: `resolve_path` accepts absolute paths, and only tests call `is_within`.
+
+## Where the code differs from the docs
+
+Checked by running the binary at commit b1cad86. Delete an entry when you fix it.
+
+- **`model` / `CODEY_MODEL` is ignored.** `Session::new()` hardcodes `DEFAULT_MODEL`, and the loop sends `session.model()`. Only `/model` in the TUI changes it.
+- **`context_window` is ignored.** Sessions always use `DEFAULT_CONTEXT_WINDOW` (128,000).
+- **`confirmation_mode` is ignored.** It is passed all the way to `run_agent`, which discards it.
+- **`workspace` only affects where AGENTS.md and skills are looked up.** Tools run in the current directory, from `Session::workspace()`.
+- **Sessions aren't saved on a fresh machine.** `ensure_dir` creates only the parent of the path it's given, so the `sessions/` data directory is never created, and callers discard the error from `save()`. When the directory does exist, the TUI resumes whichever session `read_dir` returns last, which may not be the newest.
+- **`provider = "anthropic"` doesn't work with its default URL.** `create_provider` returns the same OpenAI-style client for every provider name, and that client can't use the Messages API that `default_base_url_for("anthropic")` points to. Changing the URL to Anthropic's OpenAI-compatible endpoint (`https://api.anthropic.com/v1/chat/completions`) isn't enough: Claude 4.7 and later reject a `temperature` below 1, and `run_agent` always sends 0.2 (from Anthropic's docs, not tested against the live API).
+- **Headless mode doesn't stream.** It prints the answer once, when the run finishes.
+- **An empty model response is retried only on the first step of a run**, because `attempt` in `run_agent` is never reset.
+- **Compaction is one step late.** `run_agent` copies the messages before calling `truncate_to_budget`, so the request that triggered it still goes out at full size.
+
+## Repository notes
+
+- Keep AGENTS.md under 8,000 bytes (about 6,100 now). Codey puts it in its own system prompt and cuts it at that size with `String::truncate`, which panics if the cut lands inside a multi-byte character such as `→`. AGENTS.md files in parent directories count toward the same limit.
+- `docs/` is gitignored, although one design spec in it is tracked, so new files there won't show up in `git status`.
