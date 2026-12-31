@@ -25,7 +25,8 @@ src/
     approval.rs        Approval policy: decide() from mode, session allow rules, and tool call.
     loop_.rs           The agent loop: stream → decide → tool/subagent → repeat.
     checkpoint.rs      Per-turn snapshots in a shadow git repo; undo() and diff().
-    context.rs         Conversation + token estimation + budget/truncation.
+    compact.rs         Compaction: digest of old messages, AutoCompactor, `/compact`.
+    context.rs         Conversation, token estimation, Limits, recorded tool calls.
     side_query.rs      `/btw`: one model call without tools, outside any session.
     session.rs         Session (JSON persistence) and SessionManager.
     prompt.rs          build_system_prompt + base_persona (the Claude-like system prompt).
@@ -87,8 +88,9 @@ user ─▶ context ─▶ model ─▶ decision
   is never written to.
 - **Subagents**: the `delegate_subagent` tool hands work to a specialized
   subagent (`run_subagent`) with depth/token limits.
-- **Context**: token budget is tracked; at >90% the context is compacted
-  (old tool/assistant messages dropped) and a status note is shown.
+- **Context**: before each request, `AutoCompactor` compacts the session if system
+  prompt and messages reach `compact_percent` of `context_window`. A `Digest`
+  replaces the old messages; only its summary is written by the model.
 - **Resilience**: an empty/unusable model response is retried once before failing.
 
 ## Config & secrets

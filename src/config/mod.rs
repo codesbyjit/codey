@@ -3,7 +3,11 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_MODEL: &str = "openrouter/free";
-pub const DEFAULT_CONTEXT_WINDOW: usize = 128_000;
+pub const DEFAULT_CONTEXT_WINDOW: usize = 500_000;
+pub const DEFAULT_COMPACT_PERCENT: usize = 80;
+
+/// Lower ones would compact all the time. Higher ones leave no room for the answer.
+const COMPACT_PERCENTS: std::ops::RangeInclusive<usize> = 10..=95;
 
 /// When the TUI asks before running a tool. See `agent::approval` for the policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -50,6 +54,12 @@ pub struct Config {
     pub base_url: String,
     #[serde(default = "default_context_window")]
     pub context_window: usize,
+    /// How full the context window may get, in percent, before Codey compacts it.
+    #[serde(
+        default = "default_compact_percent",
+        deserialize_with = "lenient_percent"
+    )]
+    pub compact_percent: usize,
 
     #[serde(default)]
     pub workspace: Option<PathBuf>,
@@ -65,6 +75,24 @@ fn default_context_window() -> usize {
     DEFAULT_CONTEXT_WINDOW
 }
 
+fn default_compact_percent() -> usize {
+    DEFAULT_COMPACT_PERCENT
+}
+
+/// Takes any value: a parse error here would make `load_from_disk` discard the whole
+/// config, API key included.
+fn lenient_percent<'de, D: serde::Deserializer<'de>>(value: D) -> Result<usize, D::Error> {
+    let value = toml::Value::deserialize(value)?;
+    let text = value.as_str().map_or(value.to_string(), String::from);
+    Ok(parse_percent(&text).unwrap_or(DEFAULT_COMPACT_PERCENT))
+}
+
+fn parse_percent(text: &str) -> Option<usize> {
+    let number: f64 = text.trim().trim_end_matches('%').trim_end().parse().ok()?;
+    // Out of range numbers and NaN become 0 or the largest integer.
+    Some(number.round() as usize).filter(|percent| COMPACT_PERCENTS.contains(percent))
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -73,6 +101,7 @@ impl Default for Config {
             model: DEFAULT_MODEL.into(),
             base_url: default_base_url(),
             context_window: DEFAULT_CONTEXT_WINDOW,
+            compact_percent: DEFAULT_COMPACT_PERCENT,
             workspace: None,
             confirmation_mode: ConfirmationMode::Manual,
         }
@@ -110,6 +139,7 @@ impl Config {
             ("API_URL", "CODEY_BASE_URL"),
             ("PROVIDER", "CODEY_PROVIDER"),
             ("CONTEXT_WINDOW", "CODEY_CONTEXT_WINDOW"),
+            ("COMPACT_PERCENT", "CODEY_COMPACT_PERCENT"),
             ("CONFIRMATION_MODE", "CODEY_CONFIRMATION_MODE"),
             ("WORKSPACE", "CODEY_WORKSPACE"),
         ];
@@ -162,6 +192,12 @@ impl Config {
             if let Ok(n) = v.parse::<usize>() {
                 self.context_window = n;
             }
+        }
+        if let Some(percent) = var("CODEY_COMPACT_PERCENT")
+            .ok()
+            .and_then(|v| parse_percent(&v))
+        {
+            self.compact_percent = percent;
         }
         if let Ok(v) = var("CODEY_WORKSPACE") {
             self.workspace = Some(PathBuf::from(v));
@@ -332,6 +368,76 @@ mod tests {
             let text = toml::to_string_pretty(&config).unwrap();
             let loaded: Config = toml::from_str(&text).unwrap();
             assert_eq!(loaded.confirmation_mode, mode);
+        }
+    }
+
+    #[test]
+    fn compact_percent_loads_from_toml_and_never_loses_the_api_key() {
+        let load = |line: &str| {
+            let text = format!(
+                "provider = \"openrouter\"\napi_key = \"k\"\nmodel = \"m\"\ncontext_window = 128000\n{line}\n"
+            );
+            let config: Config = toml::from_str(&text).unwrap_or_else(|e| panic!("{line}: {e}"));
+            assert_eq!(config.api_key, "k");
+            assert_eq!(config.context_window, 128_000, "a saved value is kept");
+            config.compact_percent
+        };
+        for (value, expected) in [
+            ("60", 60),
+            ("62.4", 62),
+            ("\"70\"", 70),
+            ("\" 70 % \"", 70),
+            ("10", 10),
+            ("95", 95),
+            ("9", 80),
+            ("96", 80),
+            ("0", 80),
+            ("-5", 80),
+            ("9223372036854775807", 80),
+            ("nan", 80),
+            ("inf", 80),
+            ("\"\"", 80),
+            ("\"most\"", 80),
+            ("true", 80),
+            ("[60]", 80),
+            ("{ a = 60 }", 80),
+            ("1979-05-27", 80),
+        ] {
+            assert_eq!(
+                load(&format!("compact_percent = {value}")),
+                expected,
+                "{value}"
+            );
+        }
+        assert_eq!(load(""), DEFAULT_COMPACT_PERCENT, "an old file without it");
+
+        let config = Config {
+            compact_percent: 55,
+            ..Config::default()
+        };
+        let saved: Config = toml::from_str(&toml::to_string_pretty(&config).unwrap()).unwrap();
+        assert_eq!(saved.compact_percent, 55);
+    }
+
+    #[test]
+    fn compact_percent_loads_from_the_environment() {
+        for (value, expected) in [
+            ("70", 70),
+            ("70%", 70),
+            ("0", 60),
+            ("200", 60),
+            ("x", 60),
+            ("", 60),
+        ] {
+            let mut config = Config {
+                compact_percent: 60,
+                ..Config::default()
+            };
+            config.apply_vars(|key| match key {
+                "CODEY_COMPACT_PERCENT" => Ok(value.to_string()),
+                _ => Err(std::env::VarError::NotPresent),
+            });
+            assert_eq!(config.compact_percent, expected, "{value}");
         }
     }
 }

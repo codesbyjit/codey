@@ -16,14 +16,15 @@ use tokio::task::JoinHandle;
 use tokio_util::task::AbortOnDropHandle;
 
 use crossterm::{
-    event::{self, Event},
+    event::{self, Event, KeyCode, KeyEvent, KeyModifiers},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 
+use crate::agent::context::NOTE_PREFIX;
 use crate::agent::skills::{self, Skill};
-use crate::agent::{self, AgentEvent, ApprovalReply, Session};
-use crate::agent::{checkpoint, side_query, subagent};
+use crate::agent::{self, AgentEvent, ApprovalReply, Limits, Session};
+use crate::agent::{checkpoint, compact, side_query, subagent};
 use crate::config::{Config, ConfirmationMode};
 use crate::mcp;
 use crate::provider::Provider;
@@ -53,6 +54,13 @@ pub enum Entry {
 pub struct PendingSide {
     question: String,
     answer: oneshot::Receiver<Result<String, String>>,
+    _task: AbortOnDropHandle<()>,
+}
+
+/// A `/compact` in progress. It works on a copy of the session, so dropping this stops
+/// it and leaves the session as it was.
+pub struct PendingCompaction {
+    result: oneshot::Receiver<(Session, String)>,
     _task: AbortOnDropHandle<()>,
 }
 
@@ -103,6 +111,7 @@ pub struct App {
     /// First entry of a run that isn't in the session: one in progress or cancelled.
     pub run_start: Option<usize>,
     pub side: Option<PendingSide>,
+    pub compaction: Option<PendingCompaction>,
 }
 
 impl App {
@@ -146,6 +155,7 @@ impl App {
             answer_index: None,
             run_start: None,
             side: None,
+            compaction: None,
         };
         app.push_system(format!(
             "Welcome to Codey. Type /help for commands. Workspace: {}",
@@ -190,7 +200,7 @@ pub async fn run() -> anyhow::Result<()> {
     let workspace = config.workspace_path();
 
     let mut app = App::new(provider, registry, config.confirmation_mode, workspace);
-    app.sessions = agent::SessionManager::load_all();
+    app.sessions = agent::SessionManager::load_all(Limits::from(&config));
     app.skills = skills::discover_skills(&app.workspace);
     app.instructions = agent::instructions::discover_instructions(&app.workspace);
     if mcp_count > 0 {
@@ -252,6 +262,9 @@ async fn app_loop(
             let _ = app.sessions.current().save();
         }
         collect_side_answer(app);
+        if collect_compaction(app) {
+            let _ = app.sessions.current().save();
+        }
 
         if let Some(rx) = app.history_rx.as_mut() {
             let result = rx.try_recv();
@@ -267,7 +280,7 @@ async fn app_loop(
 
         if event::poll(std::time::Duration::from_millis(50))? {
             if let Event::Key(key) = event::read()? {
-                if input::handle_key(app, key, Instant::now()) {
+                if handle_key(app, key, Instant::now()) {
                     let input = app.input.clone();
                     submit_input(app, &input).await;
                 }
@@ -277,6 +290,16 @@ async fn app_loop(
         }
     }
     Ok(())
+}
+
+/// Returns true if the input line is to be submitted.
+fn handle_key(app: &mut App, key: KeyEvent, now: Instant) -> bool {
+    let ctrl_c = key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
+    if ctrl_c && app.compaction.is_some() {
+        cancel_compaction(app);
+        return false;
+    }
+    input::handle_key(app, key, now)
 }
 
 fn finish_run(app: &mut App, session: Session) {
@@ -477,11 +500,65 @@ fn collect_side_answer(app: &mut App) {
     }
 }
 
+/// Starts `/compact` in the background.
+pub fn start_compaction(app: &mut App) {
+    let mut session = app.sessions.current().clone();
+    let provider = app.provider.clone();
+    let (tx, rx) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        let report = compact::compact(&mut session, &provider, 0, compact::TIME_LIMIT).await;
+        let text = match report {
+            Some(report) => report.text("The session"),
+            None => format!(
+                "There is nothing worth compacting. The session has ~{} tokens.",
+                session.context().estimated_tokens()
+            ),
+        };
+        let _ = tx.send((session, text));
+    });
+    app.compaction = Some(PendingCompaction {
+        result: rx,
+        _task: AbortOnDropHandle::new(task),
+    });
+    app.status = "compacting…".into();
+}
+
+/// Takes over the result of a `/compact` that is done. Returns true if there was one, so
+/// that the session can be saved.
+fn collect_compaction(app: &mut App) -> bool {
+    let Some(pending) = app.compaction.as_mut() else {
+        return false;
+    };
+    let result = pending.result.try_recv();
+    if matches!(result, Err(TryRecvError::Empty)) {
+        return false;
+    }
+    app.compaction = None;
+    app.status = "ready".into();
+    match result {
+        Ok((session, text)) => {
+            app.sessions.replace_current(session);
+            handle_event(app, AgentEvent::Notice(text));
+            true
+        }
+        Err(_) => {
+            app.push_system("/compact failed unexpectedly. The session is as it was.");
+            false
+        }
+    }
+}
+
+pub fn cancel_compaction(app: &mut App) {
+    app.compaction = None;
+    app.status = "ready".into();
+    app.push_system("Stopped /compact. The session is as it was.");
+}
+
 /// Without this the model would believe that its edits are still in place.
 fn note_undo(session: &mut Session, label: &str) {
     if !session.context().is_empty() {
         session.add_user_message(format!(
-            "[Note from Codey, not a request: the user ran /undo, which reverted the file \
+            "{NOTE_PREFIX}the user ran /undo, which reverted the file \
              changes of the turn \"{label}\". Those edits are no longer in place. Read the \
              files again before you rely on their content.]"
         ));
@@ -512,6 +589,14 @@ async fn submit_input(app: &mut App, raw: &str) {
 
     if app.history_rx.is_some() {
         app.push_system("Wait for /undo or /diff to finish, then press Enter again.");
+        return;
+    }
+
+    if app.compaction.is_some() {
+        app.push_system(
+            "Codey is compacting the session. Press Enter again when it is done, or Ctrl-C to \
+             stop it.",
+        );
         return;
     }
 
@@ -881,5 +966,104 @@ mod tests {
         assert!(run.send(text("late")).is_err());
         assert!(app.event_rx.try_recv().is_err());
         assert_eq!(shown(&app), ["codey:before", "system:Cancelled."]);
+    }
+
+    /// An app whose session is long enough for `/compact`.
+    fn app_to_compact(provider: Arc<FakeProvider>) -> App {
+        let mut app = app_with(provider);
+        let session = app.sessions.current_mut();
+        for turn in 1..=10 {
+            session.add_user_message(format!("request {turn}"));
+            session.add_assistant_message("word ".repeat(1_000));
+        }
+        app.entries.push(Entry::User("on screen".into()));
+        app
+    }
+
+    fn contents(app: &App) -> Vec<String> {
+        let messages = app.sessions.current().context().messages();
+        messages.iter().map(|m| m.content.clone()).collect()
+    }
+
+    #[tokio::test]
+    async fn compact_shortens_the_session_and_keeps_the_screen() {
+        let provider = FakeProvider::replying(r#"{"type":"final","content":"We chose B."}"#);
+        let mut app = app_to_compact(provider.clone());
+        let before = app.sessions.current().context().estimated_tokens();
+        note_undo(app.sessions.current_mut(), "request 10");
+        let note = contents(&app).pop().unwrap();
+
+        submit_input(&mut app, "/compact").await;
+        assert!(app.compaction.is_some());
+        app.input = "next task".into();
+        submit_input(&mut app, "next task").await;
+        assert!(!app.running && app.input == "next task", "it must wait");
+        for _ in 0..500 {
+            if collect_compaction(&mut app) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        assert!(app.compaction.is_none());
+        assert_eq!(app.status, "ready");
+
+        let after = app.sessions.current().context().estimated_tokens();
+        assert!(after < before / 2, "{after} of {before}");
+        let contents = contents(&app);
+        assert!(contents[0].contains("We chose B."), "{}", contents[0]);
+        assert!(contents.contains(&"request 10".to_string()));
+        assert_eq!(contents.last(), Some(&note));
+        let shown = shown(&app);
+        assert_eq!(shown[0], "user:on screen");
+        assert!(shown.last().unwrap().contains(&format!("to ~{after} ")));
+        assert!(!shown.iter().any(|entry| entry.contains("We chose B.")));
+        assert_eq!(provider.requests.lock().unwrap().len(), 1);
+
+        // Side questions know what was compacted.
+        assert!(transcript(&app)[0].contains("We chose B."));
+    }
+
+    #[tokio::test]
+    async fn compact_says_if_there_is_nothing_to_do() {
+        let provider = FakeProvider::replying("unused");
+        let mut app = app_with(provider.clone());
+        app.sessions.current_mut().add_user_message("hello");
+        submit_input(&mut app, "/compact").await;
+        while !collect_compaction(&mut app) {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        assert!(shown(&app)[0].contains("nothing worth compacting"));
+        assert_eq!(contents(&app), ["hello"]);
+        assert!(provider.requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelling_compact_leaves_the_session_as_it_was() {
+        for with_key in [true, false] {
+            // This provider never answers.
+            let provider = Arc::new(FakeProvider::default());
+            let mut app = app_to_compact(provider.clone());
+            let before = contents(&app);
+            submit_input(&mut app, "/compact").await;
+            while provider.requests.lock().unwrap().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+            assert!(!collect_compaction(&mut app), "the model is still writing");
+
+            if with_key {
+                let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+                assert!(!handle_key(&mut app, ctrl_c, Instant::now()));
+            } else {
+                submit_input(&mut app, "/cancel").await;
+            }
+            assert!(app.compaction.is_none() && !app.should_quit);
+            assert!(!collect_compaction(&mut app));
+            assert_eq!(contents(&app), before);
+            assert_eq!(app.status, "ready");
+            // The task holds the provider until it is gone.
+            while Arc::strong_count(&provider) > 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+        }
     }
 }

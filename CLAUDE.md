@@ -36,28 +36,28 @@ To run the whole loop without a real model, set `CODEY_API_KEY` to any value and
 
 **`AgentEvent` has two consumers.** `handle_event` (`tui/mod.rs`) matches every variant, but the printer in `run_headless` ends in `_ => {}`, so it silently drops a new variant. Subagents send on their parent's channel, so their text, tool calls, and `Finished` events arrive in the same stream.
 
-**Sessions don't record the model's tool calls.** They hold user messages, tool results, and final answers. On the next step the model sees the result of `read_file` but not which path it asked for.
+**Tool calls are recorded only in the heading of their result.** Sessions hold user messages, tool results, and final answers. A result starts with ``Tool `read_file` {"path":"a.rs"} result:`` (or `failed:`), written by `add_tool_result` and read back by `recorded_call` (`agent/context.rs`). Long arguments are shortened or left out. Results saved by older versions have no arguments.
+
+**Compaction replaces old messages with a `Digest`** (`agent/compact.rs`). The digest is a field of the session file, and its text is also the first message, so whoever reads `messages()` sees it. Messages with role `user` that Codey writes itself start with `NOTE_PREFIX`; `is_request` tells them from real requests, which decides what the current request is. `compact` changes the session only at the end, so it can be aborted. The summary call goes through `side_query::ask`, whose deltas nobody hears, so it never shows up as an answer.
 
 **One policy decides when to ask permission.** `decide` (`agent/approval.rs`) takes the mode, the session's allow rules, and the call; `Tool::requires_confirmation` and `is_dangerous` (`tools/shell.rs`) no longer affect prompts. `manual` (the default) asks for every write, shell command, and network call, plus anything outside the workspace, reads included; `auto-safe` drops the prompt for writes inside the workspace; `auto-all` never asks. `classify` matches built-in tools by name and must read path arguments as the tools do; any other registered tool counts as network. Allow rules live in memory in a handle that a `Session`'s clones and subagents share. Headless mode never asks, so `cargo run -- "..."` from this directory can edit this repo or run any command unprompted. The policy only prompts: tools themselves aren't confined to the workspace.
 
 **Checkpoints sit outside the loop.** `submit_input` and `run_headless` both call `checkpoint::begin_turn` and `end_turn` around `run_agent`, on `Session::workspace()`. Cancelling aborts the task, so dropping the `Turn` takes the end snapshot on another thread; after a crash, the next turn, `/undo`, or `/diff` takes it. A snapshot can't see ignored files, so each turn records which paths it couldn't see at the start, and undo never deletes or overwrites one of those unless `before_write` saved its earlier state. All git calls go through `Store::run`, which shuts out the user's git configuration and `GIT_*` variables. Running Codey in this repo creates `.codey/history/` here.
 
-**The TUI stays usable during a run.** `app.sessions.current()` is then the state from before the run, and `finish_run` overwrites it, so nothing may change it meanwhile; that is what `ALLOWED_WHILE_BUSY` (`tui/commands.rs`) is for. `/btw` therefore adds the entries since `run_start` to the session's messages. `cancel_run` replaces the event channel, so a cancelled run can't reach the next one. Because people type during runs, a permission prompt takes no answer until typing has paused for a second (`TypingGuard`, `tui/input.rs`); until then keys go to the input line.
+**The TUI stays usable during a run.** `app.sessions.current()` is then the state from before the run, and `finish_run` overwrites it (as `collect_compaction` does after `/compact`), so nothing may change it meanwhile; that is what `ALLOWED_WHILE_BUSY` (`tui/commands.rs`) is for. `/btw` therefore adds the entries since `run_start` to the session's messages. `cancel_run` replaces the event channel, so a cancelled run can't reach the next one. Because people type during runs, a permission prompt takes no answer until typing has paused for a second (`TypingGuard`, `tui/input.rs`); until then keys go to the input line.
 
 ## Where the code differs from the docs
 
 Checked by running the binary at commit b1cad86. Delete an entry when you fix it.
 
 - **`model` / `CODEY_MODEL` is ignored.** `Session::new()` hardcodes `DEFAULT_MODEL`, and the loop sends `session.model()`. Only `/model` in the TUI changes it.
-- **`context_window` is ignored.** Sessions always use `DEFAULT_CONTEXT_WINDOW` (128,000).
 - **`workspace` only affects where AGENTS.md and skills are looked up.** Tools run in the current directory, from `Session::workspace()`.
 - **Sessions aren't saved on a fresh machine.** `ensure_dir` creates only the parent of the path it's given, so the `sessions/` data directory is never created, and callers discard the error from `save()`. When the directory does exist, the TUI resumes whichever session `read_dir` returns last, which may not be the newest.
 - **`provider = "anthropic"` doesn't work with its default URL.** `create_provider` returns the same OpenAI-style client for every provider name, and that client can't use the Messages API that `default_base_url_for("anthropic")` points to. Changing the URL to Anthropic's OpenAI-compatible endpoint (`https://api.anthropic.com/v1/chat/completions`) isn't enough: Claude 4.7 and later reject a `temperature` below 1, and `run_agent` always sends 0.2 (from Anthropic's docs, not tested against the live API).
 - **Headless mode doesn't stream.** It prints the answer once, when the run finishes.
 - **An empty model response is retried only on the first step of a run**, because `attempt` in `run_agent` is never reset.
-- **Compaction is one step late.** `run_agent` copies the messages before calling `truncate_to_budget`, so the request that triggered it still goes out at full size.
 
 ## Repository notes
 
-- Keep AGENTS.md under 8,000 bytes (about 7,200 now). Codey puts it in its own system prompt and cuts it at that size with `String::truncate`, which panics if the cut lands inside a multi-byte character such as `→`. AGENTS.md files in parent directories count toward the same limit.
+- Keep AGENTS.md under 8,000 bytes (about 7,400 now). Codey puts it in its own system prompt and cuts it at that size with `String::truncate`, which panics if the cut lands inside a multi-byte character such as `→`. AGENTS.md files in parent directories count toward the same limit.
 - `docs/` is gitignored, although one design spec in it is tracked, so new files there won't show up in `git status`.

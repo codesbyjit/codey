@@ -1,5 +1,6 @@
 pub mod approval;
 pub mod checkpoint;
+pub mod compact;
 pub mod context;
 pub mod instructions;
 pub mod loop_;
@@ -12,6 +13,7 @@ pub mod subagent;
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
 
 pub use approval::ApprovalReply;
+pub use context::Limits;
 pub use loop_::run_agent;
 pub use session::{Session, SessionManager};
 

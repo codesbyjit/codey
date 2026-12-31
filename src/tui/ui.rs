@@ -173,6 +173,8 @@ fn wrap_words(line: &str, width: usize) -> Vec<&str> {
 fn draw_input(frame: &mut Frame, app: &App, area: Rect) {
     let title = if app.running {
         " Prompt (Codey is working: /btw <question> asks on the side, Ctrl-C cancels) "
+    } else if app.compaction.is_some() {
+        " Prompt (compacting the session, Ctrl-C cancels) "
     } else {
         " Prompt "
     };
@@ -231,7 +233,7 @@ CODEY COMMANDS
 
   /help            toggle this help
   /btw <question>  ask on the side of a run
-  /cancel          cancel the run
+  /cancel          cancel the run or /compact
   /new             new session
   /sessions        list sessions
   /session <n>     switch session
@@ -239,9 +241,10 @@ CODEY COMMANDS
   /model           show model
   /model <name>    change model
   /context         context usage
+  /compact         shorten the context
   /clear           clear session
   /undo [force]    revert the last turn's file changes
-  /diff            show the last turn's file changes
+  /diff            show the last turn's diff
   /skills          discovered skills
   /agents          subagents
   /tools           available tools
@@ -251,7 +254,7 @@ CODEY COMMANDS
 KEYS
   Enter       submit
   Shift+Enter newline (not in this build)
-  Ctrl-C      cancel run or /btw / quit
+  Ctrl-C      cancel run, /compact or /btw / quit
   Ctrl-L      clear input
   PageUp/Dn   scroll
   y / a / n   permission: once / this session / deny

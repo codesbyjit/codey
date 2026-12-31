@@ -10,9 +10,9 @@ use crate::tui::App;
 const MAX_DIFF_LINES: usize = 1000;
 const MAX_DIFF_COLUMNS: usize = 500;
 
-/// Commands that work while a run, `/undo` or `/diff` is in progress. All others are
+/// Commands that work while a run, `/undo`, `/diff` or `/compact` is in progress. All others are
 /// refused then, so a new command starts out safe. Only list one that leaves the
-/// session alone: a finished run replaces the current session.
+/// session alone: a finished run or `/compact` replaces the current session.
 const ALLOWED_WHILE_BUSY: [&str; 11] = [
     "/btw",
     "/cancel",
@@ -38,6 +38,8 @@ pub fn handle_command(app: &mut App, raw: &str) -> bool {
         Some("Codey is working")
     } else if app.history_rx.is_some() {
         Some("/undo or /diff is in progress")
+    } else if app.compaction.is_some() {
+        Some("/compact is in progress")
     } else {
         None
     };
@@ -146,9 +148,10 @@ pub fn handle_command(app: &mut App, raw: &str) -> bool {
                 (tokens as f64 / budget as f64) * 100.0
             };
             app.push_system(format!(
-                "Session: {}\nMessages: {}\nEstimated tokens: ~{tokens}\nBudget: {budget}\nUsage: {percent:.1}%{}",
+                "Session: {}\nMessages: {}\nEstimated tokens: ~{tokens}\nBudget: {budget}\nUsage: {percent:.1}% (auto-compaction at {}%, which counts the system prompt too){}",
                 app.sessions.current_index() + 1,
                 ctx.len(),
+                ctx.limits().compact_percent,
                 if app.running {
                     "\n(Without the run in progress.)"
                 } else {
@@ -156,6 +159,11 @@ pub fn handle_command(app: &mut App, raw: &str) -> bool {
                 }
             ));
         }
+
+        "/compact" => match rest[..] {
+            [] => crate::tui::start_compaction(app),
+            _ => app.push_system("Usage: /compact"),
+        },
 
         "/clear" => {
             app.sessions.current_mut().clear();
@@ -235,6 +243,8 @@ pub fn handle_command(app: &mut App, raw: &str) -> bool {
         "/cancel" => {
             if app.running {
                 crate::tui::cancel_run(app);
+            } else if app.compaction.is_some() {
+                crate::tui::cancel_compaction(app);
             } else if app.side.take().is_some() {
                 app.push_system("The /btw question was dropped.");
             } else {
@@ -313,7 +323,6 @@ impl TransportName for mcp::McpTransport {
     }
 }
 
-#[allow(dead_code)]
 pub fn command_names() -> &'static [&'static str] {
     &[
         "/help",
@@ -326,6 +335,7 @@ pub fn command_names() -> &'static [&'static str] {
         "/next",
         "/model",
         "/context",
+        "/compact",
         "/clear",
         "/undo",
         "/diff",
@@ -334,7 +344,32 @@ pub fn command_names() -> &'static [&'static str] {
         "/tools",
         "/mcp",
         "/quit",
+        "/exit",
     ]
+}
+
+/// What `codey "text"` is to do with its text.
+#[derive(Debug, PartialEq)]
+pub enum HeadlessInput<'a> {
+    Task,
+    /// The words of an `/undo` or a `/diff`.
+    History(Vec<&'a str>),
+    /// A command for the TUI. As a task it would run with every tool and no prompts.
+    Refused(String),
+}
+
+impl<'a> HeadlessInput<'a> {
+    pub fn parse(text: &'a str) -> Self {
+        let words: Vec<&str> = text.split_whitespace().collect();
+        match words.first() {
+            Some(&"/undo" | &"/diff") => Self::History(words),
+            Some(command) if command_names().contains(command) => Self::Refused(format!(
+                "{command} works only in the TUI. Start it with `codey`. \
+                 `codey --help` shows what works here."
+            )),
+            _ => Self::Task,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -355,17 +390,22 @@ mod tests {
         assert!(wide.contains("codey /diff"));
     }
 
-    #[test]
-    fn commands_are_refused_during_a_run_unless_listed() {
+    #[tokio::test]
+    async fn commands_are_refused_during_a_run_unless_listed() {
         // Checked before anything is run, so that a failure can't touch real sessions.
-        for command in ["/new", "/session", "/prev", "/next", "/clear", "/model"] {
+        for command in [
+            "/new", "/session", "/prev", "/next", "/clear", "/model", "/compact", "/undo",
+        ] {
             assert!(!ALLOWED_WHILE_BUSY.contains(&command), "{command}");
         }
-        for busy_with_history in [false, true] {
+        for busy_with in ["a run", "/undo", "/compact"] {
             let mut app = testing::app();
-            app.running = !busy_with_history;
+            app.running = busy_with == "a run";
             let (_tx, rx) = oneshot::channel();
-            app.history_rx = busy_with_history.then_some(rx);
+            app.history_rx = (busy_with == "/undo").then_some(rx);
+            if busy_with == "/compact" {
+                crate::tui::start_compaction(&mut app);
+            }
             let model = app.sessions.current().model().to_string();
             let refused = command_names()
                 .iter()
@@ -405,5 +445,33 @@ mod tests {
         assert!(handle_command(&mut app, "/help") && app.show_help);
         assert!(handle_command(&mut app, "/cancel") && !app.running);
         assert!(handle_command(&mut app, "/quit") && app.should_quit);
+    }
+
+    #[test]
+    fn headless_runs_only_what_is_not_a_command() {
+        for name in command_names() {
+            for text in [name.to_string(), format!(" {name}\nand more")] {
+                match HeadlessInput::parse(&text) {
+                    HeadlessInput::History(words) => {
+                        assert!(["/undo", "/diff"].contains(&words[0]), "{text}")
+                    }
+                    HeadlessInput::Refused(message) => assert!(message.contains(name)),
+                    HeadlessInput::Task => panic!("{text} would run as a task"),
+                }
+            }
+        }
+        let undo = HeadlessInput::parse("/undo force");
+        assert_eq!(undo, HeadlessInput::History(vec!["/undo", "force"]));
+        for text in [
+            "/etc/hosts has a typo",
+            "/compact/notes.md: fix it",
+            "/help.txt",
+            "explain /compact",
+            "/unknown",
+            "/",
+            "",
+        ] {
+            assert_eq!(HeadlessInput::parse(text), HeadlessInput::Task, "{text}");
+        }
     }
 }

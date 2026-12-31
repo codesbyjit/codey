@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::approval::AllowRules;
-use super::context::Context;
+use super::compact::Digest;
+use super::context::{clip_end, is_request, Context, Limits};
 use crate::config;
 use crate::storage;
 
@@ -18,6 +19,8 @@ struct SessionFile {
     model: String,
     provider: String,
     messages: Vec<crate::provider::ChatMessage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    digest: Option<Digest>,
 }
 
 #[derive(Clone)]
@@ -34,6 +37,10 @@ pub struct Session {
 
 impl Session {
     pub fn new() -> Self {
+        Self::with_limits(Limits::default())
+    }
+
+    pub fn with_limits(limits: Limits) -> Self {
         let now = Utc::now();
         Self {
             id: Uuid::new_v4().to_string(),
@@ -41,7 +48,7 @@ impl Session {
             updated_at: now,
             model: config::DEFAULT_MODEL.to_string(),
             provider: "openrouter".to_string(),
-            context: Context::new().with_budget(config::DEFAULT_CONTEXT_WINDOW),
+            context: Context::new().with_limits(limits),
             allow_rules: AllowRules::default(),
         }
     }
@@ -101,8 +108,21 @@ impl Session {
         self.touch();
     }
 
-    pub fn add_tool_result(&mut self, tool: impl Into<String>, result: impl Into<String>) {
-        self.context.add_tool_result(tool, result);
+    pub fn add_tool_result(
+        &mut self,
+        tool: &str,
+        arguments: &serde_json::Value,
+        output: &str,
+        failed: bool,
+    ) {
+        self.context
+            .add_tool_result(tool, arguments, output, failed);
+        self.touch();
+    }
+
+    /// Puts a compacted context in place of the current one.
+    pub fn set_context(&mut self, context: Context) {
+        self.context = context;
         self.touch();
     }
 
@@ -115,23 +135,22 @@ impl Session {
         self.updated_at = Utc::now();
     }
 
+    /// The first line of the first request, even if compaction has removed it.
     pub fn title(&self) -> String {
-        self.context
-            .messages()
-            .iter()
-            .find(|m| m.role == "user")
-            .map(|m| {
-                let t = m.content.lines().next().unwrap_or("").trim();
-                if t.len() > 40 {
-                    format!("{}…", &t[..40])
-                } else {
-                    t.to_string()
-                }
-            })
+        let removed = self.context.digest().and_then(Digest::first_request);
+        let messages = self.context.messages();
+        let first = || messages.iter().find(|m| is_request(m));
+        removed
+            .or_else(|| first().map(|m| m.content.as_str()))
+            .map(|text| clip_end(text.lines().next().unwrap_or("").trim(), 43))
             .unwrap_or_else(|| "(empty)".to_string())
     }
 
     pub fn save(&self) -> Result<()> {
+        storage::save_session(&self.id, &self.to_json()?)
+    }
+
+    fn to_json(&self) -> Result<String> {
         let file = SessionFile {
             id: self.id.clone(),
             created_at: self.created_at.to_rfc3339(),
@@ -139,22 +158,21 @@ impl Session {
             model: self.model.clone(),
             provider: self.provider.clone(),
             messages: self.context.messages().to_vec(),
+            digest: self.context.digest().cloned(),
         };
-        let json = serde_json::to_string_pretty(&file)?;
-        storage::save_session(&self.id, &json)
+        Ok(serde_json::to_string_pretty(&file)?)
     }
 
-    pub fn load(id: &str) -> Result<Option<Self>> {
-        let json = match storage::load_session(id) {
-            Ok(j) => j,
-            Err(_) => return Ok(None),
-        };
-        let file: SessionFile = serde_json::from_str(&json)?;
-
-        let mut context = Context::new().with_budget(config::DEFAULT_CONTEXT_WINDOW);
-        for message in file.messages {
-            context.add(message);
+    pub fn load(id: &str, limits: Limits) -> Result<Option<Self>> {
+        match storage::load_session(id) {
+            Ok(json) => Self::from_json(&json, limits).map(Some),
+            Err(_) => Ok(None),
         }
+    }
+
+    fn from_json(json: &str, limits: Limits) -> Result<Self> {
+        let file: SessionFile = serde_json::from_str(json)?;
+        let context = Context::restore(file.messages, file.digest, limits);
 
         let created = DateTime::parse_from_rfc3339(&file.created_at)
             .map(|d| d.with_timezone(&Utc))
@@ -163,7 +181,7 @@ impl Session {
             .map(|d| d.with_timezone(&Utc))
             .unwrap_or_else(|_| Utc::now());
 
-        Ok(Some(Self {
+        Ok(Self {
             id: file.id,
             created_at: created,
             updated_at: updated,
@@ -171,7 +189,7 @@ impl Session {
             provider: file.provider,
             context,
             allow_rules: AllowRules::default(),
-        }))
+        })
     }
 
     pub fn workspace(&self) -> PathBuf {
@@ -190,29 +208,36 @@ use crate::provider::ChatMessage;
 pub struct SessionManager {
     sessions: Vec<Session>,
     current: usize,
+    /// For new sessions.
+    limits: Limits,
 }
 
 impl SessionManager {
     pub fn new() -> Self {
-        Self {
-            sessions: vec![Session::new()],
-            current: 0,
-        }
+        Self::of(Vec::new(), Limits::default())
     }
 
-    pub fn load_all() -> Self {
+    pub fn load_all(limits: Limits) -> Self {
         let ids = storage::list_sessions();
         let mut sessions: Vec<Session> = Vec::new();
         for id in ids {
-            if let Ok(Some(session)) = Session::load(&id) {
+            if let Ok(Some(session)) = Session::load(&id, limits) {
                 sessions.push(session);
             }
         }
+        Self::of(sessions, limits)
+    }
+
+    fn of(mut sessions: Vec<Session>, limits: Limits) -> Self {
         if sessions.is_empty() {
-            sessions.push(Session::new());
+            sessions.push(Session::with_limits(limits));
         }
         let current = sessions.len() - 1;
-        Self { sessions, current }
+        Self {
+            sessions,
+            current,
+            limits,
+        }
     }
 
     pub fn current(&self) -> &Session {
@@ -224,7 +249,7 @@ impl SessionManager {
     }
 
     pub fn new_session(&mut self) -> usize {
-        self.sessions.push(Session::new());
+        self.sessions.push(Session::with_limits(self.limits));
         self.current = self.sessions.len() - 1;
         self.current
     }
@@ -312,5 +337,72 @@ mod tests {
 
         assert!(sessions.previous());
         assert!(sessions.current().allow_rules().allows(&rule));
+    }
+
+    const LIMITS: Limits = Limits {
+        window: 1_000,
+        compact_percent: 60,
+    };
+
+    #[test]
+    fn new_loaded_and_switched_sessions_have_the_configured_limits() {
+        let saved = Session::new().to_json().unwrap();
+        let loaded = Session::from_json(&saved, LIMITS).unwrap();
+        let mut sessions = SessionManager::of(vec![loaded], LIMITS);
+        assert_eq!(sessions.current().context().limits(), LIMITS);
+        sessions.new_session();
+        assert_eq!(sessions.current().context().limits(), LIMITS);
+        assert!(sessions.previous());
+        assert_eq!(sessions.current().context().limits(), LIMITS);
+
+        // With no saved sessions there is a first one.
+        let sessions = SessionManager::of(Vec::new(), LIMITS);
+        assert_eq!(sessions.current().context().limits(), LIMITS);
+    }
+
+    #[test]
+    fn session_files_from_before_calls_were_recorded_load() {
+        let json = r#"{
+            "id": "x", "model": "m", "provider": "p",
+            "created_at": "2025-01-01T00:00:00Z", "updated_at": "2025-01-01T00:00:00Z",
+            "messages": [
+                {"role": "user", "content": "fix it"},
+                {"role": "tool", "content": "Tool `read_file` result:\nfn main() {}", "name": "read_file"}
+            ]
+        }"#;
+        let session = Session::from_json(json, LIMITS).unwrap();
+        assert_eq!(session.context().len(), 2);
+        assert_eq!(session.title(), "fix it");
+        assert!(!session.to_json().unwrap().contains("digest"));
+    }
+
+    #[test]
+    fn a_long_title_is_cut_between_characters() {
+        let mut session = Session::new();
+        session.add_user_message("aé日🦀".repeat(20));
+        assert!(session.title().ends_with('…'));
+    }
+
+    #[tokio::test]
+    async fn a_compacted_session_survives_saving() {
+        let mut session = Session::with_limits(LIMITS);
+        session.add_user_message("the first request");
+        session.add_assistant_message("word ".repeat(2_000));
+        session.add_user_message("the second request");
+        // This provider fails, which leaves a digest without a summary.
+        let provider = crate::agent::side_query::testing::FakeProvider::replying("FAIL");
+        let provider: std::sync::Arc<dyn crate::provider::Provider> = provider;
+        let limit = crate::agent::compact::TIME_LIMIT;
+        let report = crate::agent::compact::compact(&mut session, &provider, 0, limit).await;
+        assert!(report.is_some());
+
+        let mut loaded = Session::from_json(&session.to_json().unwrap(), LIMITS).unwrap();
+        assert_eq!(loaded.title(), "the first request");
+        assert_eq!(loaded.context().len(), session.context().len());
+        assert_eq!(loaded.context().digest(), session.context().digest());
+        assert!(loaded.context().digest().is_some());
+        loaded.clear();
+        assert_eq!(loaded.title(), "(empty)");
+        assert!(loaded.context().digest().is_none());
     }
 }

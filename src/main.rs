@@ -5,10 +5,11 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 
 use codey::{
-    agent::{checkpoint, instructions, skills, subagent, AgentEvent, Session},
+    agent::{checkpoint, instructions, skills, subagent, AgentEvent, Limits, Session},
     config::ConfirmationMode,
     provider::create_provider,
     tools::builtin_registry,
+    tui::commands::HeadlessInput,
 };
 
 #[tokio::main]
@@ -28,12 +29,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("codey {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
-        Some("/undo") | Some("/diff") => return history(&args),
-        // As a task it would run with every tool and no prompts.
-        Some(other) if other.split_whitespace().next() == Some("/btw") => {
-            eprintln!("/btw works only in the TUI: it asks about the session that is open there. Start it with `codey`.");
-            std::process::exit(1);
-        }
         Some(other) if other.starts_with('-') => {
             eprintln!("Unknown flag: {other}");
             print_help();
@@ -48,16 +43,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let prompt = args.join(" ");
+    match HeadlessInput::parse(&prompt) {
+        HeadlessInput::History(words) => return history(&words),
+        HeadlessInput::Refused(message) => {
+            eprintln!("{message}");
+            std::process::exit(1);
+        }
+        HeadlessInput::Task => {}
+    }
     run_headless(&prompt).await?;
 
     Ok(())
 }
 
 /// `codey /undo [force]` and `codey /diff`, on the current directory.
-fn history(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+fn history(words: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
     let workspace = std::env::current_dir()?;
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let result = match args[..] {
+    let result = match words {
         ["/undo"] => checkpoint::undo(&workspace, false).map(|undone| undone.message),
         ["/undo", "force"] => checkpoint::undo(&workspace, true).map(|undone| undone.message),
         ["/diff"] => checkpoint::diff(&workspace),
@@ -99,7 +101,7 @@ async fn run_headless(prompt: &str) -> Result<(), Box<dyn std::error::Error>> {
         ));
     }
 
-    let mut session = Session::new();
+    let mut session = Session::with_limits(Limits::from(&config));
     session.add_user_message(prompt);
 
     let (tx, mut rx) = mpsc::unbounded_channel::<AgentEvent>();
@@ -216,6 +218,7 @@ fn setup() -> Result<(), Box<dyn std::error::Error>> {
         model,
         base_url,
         context_window: codey::config::DEFAULT_CONTEXT_WINDOW,
+        compact_percent: codey::config::DEFAULT_COMPACT_PERCENT,
         workspace: None,
         confirmation_mode,
     };

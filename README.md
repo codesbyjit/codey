@@ -15,6 +15,8 @@ talks to an OpenRouter-compatible model.
 - **Side questions** — `/btw <question>` asks about a run while it goes on.
 - **Sessions** — persistent conversation history you can switch between
   (`/new`, `/sessions`, `/session`, `/prev`, `/next`, `/clear`).
+- **Compaction** — when a conversation nears the end of the model's context window, or
+  on `/compact`, its older part is replaced by a summary.
 - **Undo** — `/undo` reverts the file changes of the last turn, and `/diff` shows them.
 - **Skills & AGENTS.md** — repository instructions and skills are discovered
   automatically and injected into the system prompt.
@@ -38,7 +40,7 @@ codey setup
 This writes `~/.config/codey/config.toml` with your provider, API key, model, and
 preferences. A `.env` file in the project (or any parent directory) is also read
 and supports `API_KEY`, `MODEL_NAME`, `API_URL`, `PROVIDER`, `CONTEXT_WINDOW`,
-`CONFIRMATION_MODE`, and `WORKSPACE` (mapped to the canonical `CODEY_*` env vars).
+`COMPACT_PERCENT`, `CONFIRMATION_MODE`, and `WORKSPACE` (mapped to the canonical `CODEY_*` env vars).
 
 Environment variables override the saved config:
 
@@ -66,7 +68,7 @@ codey --version      # show version
 | Key | Action |
 | --- | --- |
 | `Enter` | submit prompt |
-| `Ctrl-C` | cancel a running agent, also at a permission prompt / drop a pending `/btw` / quit when idle |
+| `Ctrl-C` | cancel a running agent, also at a permission prompt / stop `/compact` / drop a pending `/btw` / quit when idle |
 | `Ctrl-L` | clear the input line |
 | `PageUp` / `PageDn` | scroll the conversation |
 | `y` / `a` / `n` | permission prompt: allow once / allow for this session / deny, once you have stopped typing for a second |
@@ -75,10 +77,10 @@ codey --version      # show version
 ### Slash commands
 
 `/help` `/btw <question>` `/cancel` `/new` `/sessions` `/session <n>` `/prev` `/next` `/model [name]`
-`/context` `/clear` `/undo [force]` `/diff` `/skills` `/agents` `/tools` `/mcp` `/quit`
+`/context` `/compact` `/clear` `/undo [force]` `/diff` `/skills` `/agents` `/tools` `/mcp` `/quit`
 
-While Codey works, commands that change or switch the session, and `/undo` and `/diff`,
-are refused. Other text waits in the input line until you press Enter after the run.
+While Codey works or compacts, commands that change or switch the session, and `/undo`
+and `/diff`, are refused. Other text waits in the input line until you press Enter after the run.
 
 ### Side questions
 
@@ -87,6 +89,23 @@ and the run's progress so far, but it has no tools, so it can't read files or ch
 anything. The answer is only shown on screen: the run doesn't see it and it isn't saved.
 You can ask one question at a time. A pending one survives the end or the cancelling of
 the run, and is dropped when you clear or switch the session. `/btw` works only in the TUI.
+
+### Compaction
+
+Codey compacts a conversation by itself, in the TUI, headless and in subagents, when the
+next request would fill `compact_percent` of `context_window`. `/compact` does it at once.
+What stays:
+
+- your current request and the latest messages, word for word
+- your earlier requests, shortened, and the list of files read or changed with the file tools
+- a summary of decisions and findings, written by the model. If the model gives none,
+  Codey says so and compacts without it.
+
+The rest is removed from the session for good, but stays on screen until you leave it.
+`Ctrl-C` or `/cancel` stops `/compact` and leaves the session as it was.
+
+Set `context_window` to what your model really has. If it is larger than that, requests
+fail before Codey compacts anything.
 
 ### Undo
 
@@ -124,7 +143,8 @@ count as ignore rules, so files ignored in other ways are copied into the histor
 | `api_key` | — | your provider key |
 | `model` | `openrouter/free` | model identifier |
 | `base_url` | OpenRouter chat completions | API endpoint |
-| `context_window` | `128000` | token budget for context compaction |
+| `context_window` | `500000` | size of the model's context window in tokens |
+| `compact_percent` | `80` | how full it may get before Codey compacts, from 10 to 95 |
 | `workspace` | current dir | root the agent operates in |
 | `confirmation_mode` | `manual` | when the TUI asks first: `manual`, `auto-safe`, or `auto-all` |
 
@@ -143,7 +163,8 @@ workspace, that tool on that exact outside path, or that external tool. It is
 forgotten when Codey exits.
 
 **Headless mode (`codey "your task"`) never asks, whatever the mode**, because nobody
-is there to answer. It can edit files and run any command unprompted.
+is there to answer. It can edit files and run any command unprompted. Of the slash
+commands only `/undo` and `/diff` work there; the others are refused, not run as a task.
 
 ## Development
 

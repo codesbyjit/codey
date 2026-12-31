@@ -4,8 +4,9 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
 use super::approval::{self, AllowRules, Approval, ApprovalReply};
+use super::compact::AutoCompactor;
 use super::subagent::{self, parse_delegate_args, run_subagent, MAX_SUBAGENTS, MAX_SUBAGENT_DEPTH};
-use super::{summarize_args, AgentEvent, EventSink, Session};
+use super::{summarize_args, AgentEvent, EventSink, Limits, Session};
 use crate::config::ConfirmationMode;
 use crate::provider::{CompletionRequest, FinishDecision, Provider, StreamDelta};
 use crate::tools::{ToolContext, ToolRegistry};
@@ -35,6 +36,8 @@ pub async fn run_agent(
 
     let request_tools = tool_defs;
 
+    let mut compactor = AutoCompactor::new(provider.clone(), system_prompt, depth);
+
     let mut iteration = 0usize;
     let mut attempt = 0usize;
     loop {
@@ -49,19 +52,12 @@ pub async fn run_agent(
             return Err(msg);
         }
 
+        compactor.run_if_due(session, events).await;
+
         let _ = events.send(AgentEvent::Status("thinking…".into()));
 
         let mut messages = vec![crate::provider::ChatMessage::system(system_prompt)];
         messages.extend(session.context().messages().iter().cloned());
-
-        if session.context().usage_percent() > 90.0 {
-            let removed = session.context_mut().truncate_to_budget(80.0);
-            if removed > 0 {
-                let _ = events.send(AgentEvent::Status(format!(
-                    "compacted context (removed {removed} old messages)"
-                )));
-            }
-        }
 
         let req = CompletionRequest {
             model: session.model().to_string(),
@@ -156,7 +152,7 @@ pub async fn run_agent(
                             output: msg.clone(),
                             is_error: true,
                         });
-                        session.add_tool_result(name.clone(), msg);
+                        session.add_tool_result(&name, &arguments, &msg, true);
                         continue;
                     }
                 }
@@ -184,7 +180,7 @@ pub async fn run_agent(
                                 output: msg.clone(),
                                 is_error: true,
                             });
-                            session.add_tool_result(name.clone(), msg);
+                            session.add_tool_result(&name, &arguments, &msg, true);
                             continue;
                         }
                     }
@@ -202,6 +198,7 @@ pub async fn run_agent(
                         depth,
                         active_subagents.clone(),
                         session.allow_rules().clone(),
+                        session.context().limits(),
                     )
                     .await
                 } else {
@@ -218,7 +215,7 @@ pub async fn run_agent(
                     output: out.clone(),
                     is_error,
                 });
-                session.add_tool_result(name.clone(), out);
+                session.add_tool_result(&name, &arguments, &out, is_error);
             }
         }
     }
@@ -250,6 +247,7 @@ async fn execute_delegate(
     depth: usize,
     active_subagents: Arc<AtomicUsize>,
     allow_rules: AllowRules,
+    limits: Limits,
 ) -> Result<String, String> {
     let (agent_name, task) = parse_delegate_args(arguments)
         .ok_or_else(|| "delegate_subagent requires `agent` and `task` arguments.".to_string())?;
@@ -283,6 +281,7 @@ async fn execute_delegate(
         workspace,
         active_subagents,
         allow_rules,
+        limits,
     )
     .await
 }
