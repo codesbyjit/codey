@@ -6,25 +6,65 @@ use crate::agent::{checkpoint, subagent, AgentEvent};
 use crate::mcp;
 use crate::tui::App;
 
-// The message pane counts lines in a `u16` and formats all of them for every frame.
+// The message pane formats all lines for every frame.
 const MAX_DIFF_LINES: usize = 1000;
 const MAX_DIFF_COLUMNS: usize = 500;
 
-pub fn handle_command(app: &mut App, raw: &str) {
+/// Commands that work while a run, `/undo` or `/diff` is in progress. All others are
+/// refused then, so a new command starts out safe. Only list one that leaves the
+/// session alone: a finished run replaces the current session.
+const ALLOWED_WHILE_BUSY: [&str; 11] = [
+    "/btw",
+    "/cancel",
+    "/help",
+    "/quit",
+    "/exit",
+    "/sessions",
+    "/context",
+    "/skills",
+    "/agents",
+    "/tools",
+    "/mcp",
+];
+
+/// Returns false if the command was refused for now, so that its text can stay in the
+/// input line.
+pub fn handle_command(app: &mut App, raw: &str) -> bool {
     let mut parts = raw.split_whitespace();
     let command = parts.next().unwrap_or("");
     let rest: Vec<&str> = parts.collect();
+
+    let busy = if app.running {
+        Some("Codey is working")
+    } else if app.history_rx.is_some() {
+        Some("/undo or /diff is in progress")
+    } else {
+        None
+    };
+    if let Some(reason) = busy {
+        if !ALLOWED_WHILE_BUSY.contains(&command) {
+            app.push_system(format!(
+                "{command} can't be used while {reason}. These can: {}",
+                ALLOWED_WHILE_BUSY.join(" ")
+            ));
+            return false;
+        }
+    }
 
     match command {
         "/help" => {
             app.show_help = !app.show_help;
         }
 
+        "/btw" => {
+            let question = raw.trim_start().strip_prefix(command).unwrap_or("").trim();
+            return crate::tui::ask_side_question(app, question);
+        }
+
         "/new" => {
             let n = app.sessions.new_session() + 1;
             let _ = app.sessions.save_all();
-            app.entries.clear();
-            app.push_system(format!("Started session {n}."));
+            app.start_over(format!("Started session {n}."));
         }
 
         "/sessions" => {
@@ -49,8 +89,7 @@ pub fn handle_command(app: &mut App, raw: &str) {
                         app.push_system("Session numbers start at 1.".to_string());
                     } else if app.sessions.switch_to(num - 1) {
                         let _ = app.sessions.save_all();
-                        app.entries.clear();
-                        app.push_system(format!("Switched to session {num}."));
+                        app.start_over(format!("Switched to session {num}."));
                     } else {
                         app.push_system(format!("Session {num} does not exist."));
                     }
@@ -65,8 +104,7 @@ pub fn handle_command(app: &mut App, raw: &str) {
         "/prev" => {
             if app.sessions.previous() {
                 let _ = app.sessions.save_all();
-                app.entries.clear();
-                app.push_system(format!(
+                app.start_over(format!(
                     "Switched to session {}.",
                     app.sessions.current_index() + 1
                 ));
@@ -78,8 +116,7 @@ pub fn handle_command(app: &mut App, raw: &str) {
         "/next" => {
             if app.sessions.next() {
                 let _ = app.sessions.save_all();
-                app.entries.clear();
-                app.push_system(format!(
+                app.start_over(format!(
                     "Switched to session {}.",
                     app.sessions.current_index() + 1
                 ));
@@ -109,17 +146,21 @@ pub fn handle_command(app: &mut App, raw: &str) {
                 (tokens as f64 / budget as f64) * 100.0
             };
             app.push_system(format!(
-                "Session: {}\nMessages: {}\nEstimated tokens: ~{tokens}\nBudget: {budget}\nUsage: {percent:.1}%",
+                "Session: {}\nMessages: {}\nEstimated tokens: ~{tokens}\nBudget: {budget}\nUsage: {percent:.1}%{}",
                 app.sessions.current_index() + 1,
-                ctx.len()
+                ctx.len(),
+                if app.running {
+                    "\n(Without the run in progress.)"
+                } else {
+                    ""
+                }
             ));
         }
 
         "/clear" => {
             app.sessions.current_mut().clear();
-            app.entries.clear();
             let _ = app.sessions.current().save();
-            app.push_system("Context cleared.".to_string());
+            app.start_over("Context cleared.".to_string());
         }
 
         "/undo" => match rest[..] {
@@ -194,7 +235,10 @@ pub fn handle_command(app: &mut App, raw: &str) {
         "/cancel" => {
             if app.running {
                 crate::tui::cancel_run(app);
-                app.push_system("Cancelled.".to_string());
+            } else if app.side.take().is_some() {
+                app.push_system("The /btw question was dropped.");
+            } else {
+                app.push_system("Nothing to cancel.");
             }
         }
 
@@ -204,6 +248,7 @@ pub fn handle_command(app: &mut App, raw: &str) {
             ));
         }
     }
+    true
 }
 
 /// Runs `/undo` or `/diff` in the background. The job returns the text to show and
@@ -272,6 +317,8 @@ impl TransportName for mcp::McpTransport {
 pub fn command_names() -> &'static [&'static str] {
     &[
         "/help",
+        "/btw",
+        "/cancel",
         "/new",
         "/sessions",
         "/session",
@@ -293,6 +340,7 @@ pub fn command_names() -> &'static [&'static str] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::{testing, Entry};
 
     #[test]
     fn long_diffs_are_cut_and_say_so() {
@@ -305,5 +353,57 @@ mod tests {
         let wide = cap_diff(&"é".repeat(MAX_DIFF_COLUMNS + 1));
         assert!(wide.contains('…'));
         assert!(wide.contains("codey /diff"));
+    }
+
+    #[test]
+    fn commands_are_refused_during_a_run_unless_listed() {
+        // Checked before anything is run, so that a failure can't touch real sessions.
+        for command in ["/new", "/session", "/prev", "/next", "/clear", "/model"] {
+            assert!(!ALLOWED_WHILE_BUSY.contains(&command), "{command}");
+        }
+        for busy_with_history in [false, true] {
+            let mut app = testing::app();
+            app.running = !busy_with_history;
+            let (_tx, rx) = oneshot::channel();
+            app.history_rx = busy_with_history.then_some(rx);
+            let model = app.sessions.current().model().to_string();
+            let refused = command_names()
+                .iter()
+                .filter(|name| !ALLOWED_WHILE_BUSY.contains(name));
+            for command in refused.chain(&["/added-later"]) {
+                app.entries.clear();
+                assert!(!handle_command(&mut app, &format!("{command} 1")));
+                let Some(Entry::System(message)) = app.entries.last() else {
+                    panic!("{command} said nothing");
+                };
+                assert!(message.contains("can't be used while"), "{message}");
+            }
+            assert_eq!(app.sessions.len(), 1);
+            assert_eq!(app.sessions.current().model(), model);
+        }
+    }
+
+    #[test]
+    fn listed_commands_work_during_a_run() {
+        let mut app = testing::app();
+        app.running = true;
+        for command in [
+            "/sessions",
+            "/context",
+            "/skills",
+            "/agents",
+            "/tools",
+            "/btw",
+        ] {
+            app.entries.clear();
+            assert!(handle_command(&mut app, command));
+            let Some(Entry::System(message)) = app.entries.last() else {
+                panic!("{command} said nothing");
+            };
+            assert!(!message.contains("can't be used"), "{message}");
+        }
+        assert!(handle_command(&mut app, "/help") && app.show_help);
+        assert!(handle_command(&mut app, "/cancel") && !app.running);
+        assert!(handle_command(&mut app, "/quit") && app.should_quit);
     }
 }

@@ -5,6 +5,7 @@ pub mod instructions;
 pub mod loop_;
 pub mod prompt;
 pub mod session;
+pub mod side_query;
 pub mod skills;
 pub mod subagent;
 

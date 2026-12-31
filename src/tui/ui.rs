@@ -3,7 +3,7 @@ use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::tui::{App, Entry, PermissionPrompt};
 
@@ -30,32 +30,48 @@ pub fn draw(frame: &mut Frame, app: &App) {
     }
 }
 
-fn draw_messages(frame: &mut Frame, app: &App, area: Rect) {
-    let mut lines: Vec<Line> = Vec::new();
+/// The lines of the message pane, wrapped to its width so that they can be counted.
+struct Rows {
+    width: usize,
+    rows: Vec<Line<'static>>,
+}
 
-    for entry in &app.entries {
+impl Rows {
+    fn heading(&mut self, text: &str, color: Color) {
+        let style = Style::default().add_modifier(Modifier::BOLD).fg(color);
+        self.text("", text, style);
+    }
+
+    /// Puts `prefix` before every line of the text.
+    fn text(&mut self, prefix: &str, text: &str, style: impl Into<Style>) {
+        let style = style.into();
+        for line in text.lines() {
+            for row in wrap_words(&format!("{prefix}{line}"), self.width) {
+                self.rows.push(Line::styled(row.to_string(), style));
+            }
+        }
+    }
+}
+
+fn draw_messages(frame: &mut Frame, app: &App, area: Rect) {
+    let mut out = Rows {
+        width: area.width.saturating_sub(2) as usize,
+        rows: Vec::new(),
+    };
+    let last_question = app
+        .entries
+        .iter()
+        .rposition(|entry| matches!(entry, Entry::SideQuestion(_)));
+
+    for (index, entry) in app.entries.iter().enumerate() {
         match entry {
             Entry::User(text) => {
-                lines.push(Line::from(Span::styled(
-                    "You",
-                    Style::default()
-                        .add_modifier(Modifier::BOLD)
-                        .fg(Color::Green),
-                )));
-                for line in text.lines() {
-                    lines.push(Line::from(format!("  {line}")));
-                }
+                out.heading("You", Color::Green);
+                out.text("  ", text, Style::default());
             }
             Entry::Assistant(text) => {
-                lines.push(Line::from(Span::styled(
-                    "Codey",
-                    Style::default()
-                        .add_modifier(Modifier::BOLD)
-                        .fg(Color::Cyan),
-                )));
-                for line in text.lines() {
-                    lines.push(Line::from(format!("  {line}")));
-                }
+                out.heading("Codey", Color::Cyan);
+                out.text("  ", text, Style::default());
             }
             Entry::Tool {
                 name,
@@ -64,97 +80,111 @@ fn draw_messages(frame: &mut Frame, app: &App, area: Rect) {
                 is_error,
             } => {
                 let color = if *is_error { Color::Red } else { Color::Yellow };
-                lines.push(Line::from(Span::styled(
-                    format!("Tool ▸ {name}"),
-                    Style::default().add_modifier(Modifier::BOLD).fg(color),
-                )));
-                if !summary.is_empty() {
-                    for line in summary.lines() {
-                        lines.push(Line::from(Span::styled(
-                            format!("  ↳ {line}"),
-                            Style::default().fg(Color::DarkGray),
-                        )));
-                    }
+                out.heading(&format!("Tool ▸ {name}"), color);
+                // The output takes the place of the arguments.
+                if output.is_empty() {
+                    out.text("  ↳ ", summary, Color::DarkGray);
                 }
                 let out_lines: Vec<&str> = output.lines().collect();
                 let cap = 80;
-                let shown = if out_lines.len() > cap {
-                    &out_lines[..cap]
-                } else {
-                    &out_lines[..]
-                };
-                for line in shown {
-                    lines.push(Line::from(Span::styled(
-                        format!("  {line}"),
-                        Style::default().fg(if *is_error { Color::Red } else { Color::Gray }),
-                    )));
-                }
+                let shown = &out_lines[..out_lines.len().min(cap)];
+                let color = if *is_error { Color::Red } else { Color::Gray };
+                out.text("  ", &shown.join("\n"), color);
                 if out_lines.len() > cap {
-                    lines.push(Line::from(Span::styled(
-                        format!(
-                            "  … {} more lines (output truncated)",
-                            out_lines.len() - cap
-                        ),
-                        Style::default().fg(Color::DarkGray),
-                    )));
+                    let more = out_lines.len() - cap;
+                    let note = format!("… {more} more lines (output truncated)");
+                    out.text("  ", &note, Color::DarkGray);
                 }
             }
-            Entry::System(text) => {
-                for line in text.lines() {
-                    lines.push(Line::from(Span::styled(
-                        format!("· {line}"),
-                        Style::default().fg(Color::DarkGray),
-                    )));
+            Entry::System(text) => out.text("· ", text, Color::DarkGray),
+            Entry::Error(text) => out.text("", &format!("Error: {text}"), Color::Red),
+            Entry::SideQuestion(question) => {
+                out.heading("You, on the side (/btw)", Color::Magenta);
+                out.text("  ", question, Style::default());
+                if app.side.is_some() && last_question == Some(index) {
+                    out.text("  ", "waiting for the answer…", Color::DarkGray);
                 }
             }
-            Entry::Error(text) => {
-                lines.push(Line::from(Span::styled(
-                    format!("Error: {text}"),
-                    Style::default().fg(Color::Red),
-                )));
+            Entry::SideAnswer { question, answer } => {
+                out.heading("Side answer (/btw)", Color::Magenta);
+                out.text("  ", &format!("to: {question}"), Color::DarkGray);
+                match answer {
+                    Ok(text) => out.text("  ", text, Style::default()),
+                    Err(text) => out.text("  ", text, Color::Red),
+                }
             }
         }
-        lines.push(Line::from(""));
+        out.rows.push(Line::default());
     }
 
-    let total = lines.len() as u16;
-    let visible = area.height.saturating_sub(2);
-    let max_scroll = total.saturating_sub(visible);
-    let scroll = if app.auto_scroll {
-        max_scroll
-    } else {
-        app.scroll.min(max_scroll)
-    };
+    let visible = area.height.saturating_sub(2) as usize;
+    let end = out.rows.len().saturating_sub(visible);
+    app.max_scroll.set(end);
+    if app.auto_scroll || app.scroll.get() > end {
+        app.scroll.set(end);
+    }
 
-    let paragraph = Paragraph::new(lines)
-        .block(
-            Block::default()
-                .title(format!(
-                    " Codey │ Session {} ",
-                    app.sessions.current_index() + 1
-                ))
-                .borders(Borders::ALL),
-        )
-        .wrap(Wrap { trim: false })
-        .scroll((scroll, 0));
-
+    let rows = out.rows.into_iter().skip(app.scroll.get()).take(visible);
+    let paragraph = Paragraph::new(rows.collect::<Vec<_>>()).block(
+        Block::default()
+            .title(format!(
+                " Codey │ Session {} ",
+                app.sessions.current_index() + 1
+            ))
+            .borders(Borders::ALL),
+    );
     frame.render_widget(paragraph, area);
 }
 
-fn draw_input(frame: &mut Frame, app: &App, area: Rect) {
-    let prompt = if app.running {
-        "▌ thinking… (Ctrl-C to cancel)"
-    } else {
-        "> "
-    };
-    let content = format!("{prompt}{}", app.input);
-    let paragraph = Paragraph::new(content)
-        .block(Block::default().title(" Prompt ").borders(Borders::ALL))
-        .wrap(Wrap { trim: false });
-    frame.render_widget(paragraph, area);
+/// Splits a line at spaces into rows of at most `width` columns. A word that is
+/// longer than a row is split too.
+fn wrap_words(line: &str, width: usize) -> Vec<&str> {
+    // No character takes more columns than bytes.
+    if line.len() <= width {
+        return vec![line];
+    }
+    let mut rows = Vec::new();
+    let (mut start, mut used) = (0, 0);
+    // Where the last word of the row starts, if another one is before it.
+    let mut word = 0;
+    for (i, c) in line.char_indices() {
+        let columns = c.width().unwrap_or(0);
+        if used + columns > width && i > start {
+            if c == ' ' {
+                // The end of the row takes its place.
+                rows.push(&line[start..i]);
+                (start, word, used) = (i + 1, 0, 0);
+                continue;
+            }
+            let cut = if word > start { word } else { i };
+            rows.push(&line[start..cut]);
+            start = cut;
+            used = line[start..i].chars().filter_map(|c| c.width()).sum();
+        }
+        if c == ' ' && line[start..i].ends_with(|before| before != ' ') {
+            word = i + 1;
+        }
+        used += columns;
+    }
+    rows.push(&line[start..]);
+    rows
+}
 
-    let x = area.x + 1 + prompt.chars().count() as u16 + app.cursor as u16;
-    let x = x.min(area.x + area.width.saturating_sub(2));
+fn draw_input(frame: &mut Frame, app: &App, area: Rect) {
+    let title = if app.running {
+        " Prompt (Codey is working: /btw <question> asks on the side, Ctrl-C cancels) "
+    } else {
+        " Prompt "
+    };
+    let prompt = "> ";
+    let cursor = (prompt.width() + app.input[..app.cursor].width()) as u16;
+    // A long line moves left to keep the cursor in view.
+    let hidden = (cursor + 1).saturating_sub(area.width.saturating_sub(2));
+    let paragraph = Paragraph::new(format!("{prompt}{}", app.input))
+        .block(Block::default().title(title).borders(Borders::ALL))
+        .scroll((0, hidden));
+    frame.render_widget(paragraph, area);
+    let x = area.x + 1 + cursor.saturating_sub(hidden);
     frame.set_cursor_position((x, area.y + 1));
 }
 
@@ -196,12 +226,12 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_help(frame: &mut Frame) {
-    let area = centered_rect(60, 70, frame.area());
-    frame.render_widget(Clear, area);
     let text = "\
 CODEY COMMANDS
 
   /help            toggle this help
+  /btw <question>  ask on the side of a run
+  /cancel          cancel the run
   /new             new session
   /sessions        list sessions
   /session <n>     switch session
@@ -221,12 +251,17 @@ CODEY COMMANDS
 KEYS
   Enter       submit
   Shift+Enter newline (not in this build)
-  Ctrl-C      cancel run / quit
+  Ctrl-C      cancel run or /btw / quit
   Ctrl-L      clear input
   PageUp/Dn   scroll
   y / a / n   permission: once / this session / deny
 
 Press /help or Esc to close.";
+    let mut area = centered_rect(60, 100, frame.area());
+    let height = area.height.min(text.lines().count() as u16 + 2);
+    area.y += (area.height - height) / 2;
+    area.height = height;
+    frame.render_widget(Clear, area);
     let p = Paragraph::new(text)
         .block(Block::default().title(" Codey Help ").borders(Borders::ALL))
         .wrap(Wrap { trim: false });
@@ -234,6 +269,9 @@ Press /help or Esc to close.";
 }
 
 const PERMISSION_KEYS: [&str; 3] = ["y = allow once", "a = allow for this session", "n = deny"];
+
+/// Shown instead of the keys until typing pauses.
+const PERMISSION_WAIT: &str = "You may still be typing. Pause for a second, then answer here.";
 
 /// Draws the prompt with the answer keys pinned to the bottom. A description too
 /// long for the screen scrolls above them.
@@ -243,7 +281,12 @@ fn draw_permission(frame: &mut Frame, prompt: &PermissionPrompt) {
     let inner_width = width.saturating_sub(2) as usize;
 
     let one_line = PERMISSION_KEYS.join("   ");
-    let keys = if one_line.len() <= inner_width {
+    let keys = if !prompt.guard.is_open() {
+        wrap_words(PERMISSION_WAIT, inner_width)
+            .into_iter()
+            .map(String::from)
+            .collect()
+    } else if one_line.len() <= inner_width {
         vec![one_line]
     } else {
         PERMISSION_KEYS.map(String::from).to_vec()
@@ -288,7 +331,12 @@ fn draw_permission(frame: &mut Frame, prompt: &PermissionPrompt) {
         .take(body_rows)
         .map(Line::from)
         .collect();
-    let keys: Vec<Line> = keys.into_iter().map(|k| Line::from(k).bold()).collect();
+    let style = if prompt.guard.is_open() {
+        Style::default().bold()
+    } else {
+        Style::default().fg(Color::Yellow)
+    };
+    let keys: Vec<Line> = keys.into_iter().map(|k| Line::styled(k, style)).collect();
     frame.render_widget(Clear, area);
     frame.render_widget(block, area);
     frame.render_widget(Paragraph::new(visible), body_area);
@@ -335,6 +383,9 @@ mod tests {
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
     use std::cell::Cell;
+    use std::time::Instant;
+
+    use crate::tui::input::{TypingGuard, TYPING_PAUSE};
 
     fn draw_prompt(width: u16, height: u16, prompt: &PermissionPrompt) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
@@ -349,7 +400,16 @@ mod tests {
             description: description.into(),
             responder: tokio::sync::oneshot::channel().0,
             scroll: Cell::new(0),
+            guard: open_guard(),
         }
+    }
+
+    fn open_guard() -> TypingGuard {
+        let start = Instant::now();
+        let mut guard = TypingGuard::default();
+        guard.drawn(start);
+        guard.no_key_waiting(start + TYPING_PAUSE);
+        guard
     }
 
     #[test]
@@ -385,5 +445,126 @@ mod tests {
             assert!(screen.contains(text), "{text}\n{screen}");
         }
         assert!(!screen.contains("scroll"));
+    }
+
+    fn draw_app(app: &App) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(40, 13)).unwrap();
+        terminal.draw(|frame| draw(frame, app)).unwrap();
+        terminal.backend().to_string()
+    }
+
+    fn press(app: &mut App, code: crossterm::event::KeyCode) {
+        crate::tui::input::handle_key(app, code.into(), Instant::now());
+    }
+
+    #[test]
+    fn page_up_starts_from_what_is_on_screen() {
+        use crossterm::event::KeyCode::{PageDown, PageUp};
+        let mut app = crate::tui::testing::app();
+        let lines: Vec<String> = (0..50).map(|i| format!("line{i}.")).collect();
+        app.push_system(lines.join("\n"));
+        assert!(draw_app(&app).contains("line49."));
+
+        press(&mut app, PageUp);
+        let screen = draw_app(&app);
+        assert!(
+            !screen.contains("line49.") && screen.contains("line44."),
+            "{screen}"
+        );
+
+        press(&mut app, PageDown);
+        draw_app(&app);
+        app.entries.push(Entry::System("newest".into()));
+        assert!(
+            draw_app(&app).contains("newest"),
+            "follows again at the end"
+        );
+    }
+
+    #[test]
+    fn the_end_of_a_long_paragraph_is_on_screen() {
+        let mut app = crate::tui::testing::app();
+        app.entries
+            .push(Entry::Assistant(format!("{}THE END", "word ".repeat(200))));
+        let screen = draw_app(&app);
+        assert!(screen.contains("THE END"), "{screen}");
+    }
+
+    #[test]
+    fn new_messages_do_not_move_someone_who_scrolled_up() {
+        use crossterm::event::KeyCode::PageUp;
+        let mut app = crate::tui::testing::app();
+        app.push_system("line\n".repeat(50));
+        draw_app(&app);
+        press(&mut app, PageUp);
+        let before = app.scroll.get();
+        crate::tui::handle_event(&mut app, crate::tui::testing::text("streamed"));
+        assert!(!draw_app(&app).contains("streamed"));
+        assert_eq!(app.scroll.get(), before);
+    }
+
+    #[test]
+    fn a_prompt_shows_that_it_waits_for_a_pause() {
+        let mut prompt = prompt("Run it?");
+        prompt.guard = TypingGuard::default();
+        for width in [80, 30] {
+            let screen = draw_prompt(width, 24, &prompt);
+            assert!(screen.contains("Pause for a"), "{screen}");
+            assert!(!screen.contains("y = allow once"), "{screen}");
+        }
+        prompt.guard = open_guard();
+        assert!(!draw_prompt(80, 24, &prompt).contains("Pause for a"));
+    }
+
+    #[test]
+    fn the_input_line_stays_readable_during_a_run() {
+        let mut app = crate::tui::testing::app();
+        app.running = true;
+        app.input = format!("{}THE END", "é".repeat(100));
+        app.cursor = app.input.len();
+        assert!(draw_app(&app).contains("THE END"));
+        app.cursor = 0;
+        assert!(draw_app(&app).contains("> éé"));
+    }
+
+    #[test]
+    fn the_help_shows_all_commands_on_a_small_terminal() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(draw_help).unwrap();
+        let screen = terminal.backend().to_string();
+        assert!(
+            screen.contains("/btw") && screen.contains("/quit"),
+            "{screen}"
+        );
+    }
+
+    #[test]
+    fn side_answers_are_marked() {
+        let mut app = crate::tui::testing::app();
+        app.entries.push(Entry::SideAnswer {
+            question: "why?".into(),
+            answer: Ok("because".into()),
+        });
+        let screen = draw_app(&app);
+        for text in ["Side answer (/btw)", "to: why?", "  because"] {
+            assert!(screen.contains(text), "{screen}");
+        }
+    }
+
+    #[test]
+    fn wraps_at_words() {
+        assert_eq!(wrap_words("one two three", 8), ["one two ", "three"]);
+        assert_eq!(wrap_words("one two three", 7), ["one two", "three"]);
+        assert_eq!(wrap_words("abcdefgh", 3), ["abc", "def", "gh"]);
+        // An indent isn't a word, so the long word doesn't leave a blank row.
+        assert_eq!(wrap_words("  abcdefgh", 4), ["  ab", "cdef", "gh"]);
+        assert_eq!(wrap_words("日本語 日本", 6), ["日本語", "日本"]);
+        assert_eq!(wrap_words("", 3), [""]);
+        assert_eq!(wrap_words("ab", 0), ["a", "b"]);
+        for width in 1..12 {
+            for row in wrap_words("a bb  ccc dddd é 日本語 eeeeeeeeeeeee", width) {
+                assert!(row.width() <= width.max(2), "{width}: {row:?}");
+            }
+        }
     }
 }

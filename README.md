@@ -12,6 +12,7 @@ talks to an OpenRouter-compatible model.
   the session.
 - **Tool use** — list/read/write/edit files, search the codebase, and run shell
   commands, with a choice of when to ask for confirmation in the TUI.
+- **Side questions** — `/btw <question>` asks about a run while it goes on.
 - **Sessions** — persistent conversation history you can switch between
   (`/new`, `/sessions`, `/session`, `/prev`, `/next`, `/clear`).
 - **Undo** — `/undo` reverts the file changes of the last turn, and `/diff` shows them.
@@ -65,16 +66,27 @@ codey --version      # show version
 | Key | Action |
 | --- | --- |
 | `Enter` | submit prompt |
-| `Ctrl-C` | cancel a running agent / quit when idle |
+| `Ctrl-C` | cancel a running agent, also at a permission prompt / drop a pending `/btw` / quit when idle |
 | `Ctrl-L` | clear the input line |
 | `PageUp` / `PageDn` | scroll the conversation |
-| `y` / `a` / `n` | permission prompt: allow once / allow for this session / deny |
+| `y` / `a` / `n` | permission prompt: allow once / allow for this session / deny, once you have stopped typing for a second |
 | `/help` | show available commands |
 
 ### Slash commands
 
-`/help` `/new` `/sessions` `/session <n>` `/prev` `/next` `/model [name]`
+`/help` `/btw <question>` `/cancel` `/new` `/sessions` `/session <n>` `/prev` `/next` `/model [name]`
 `/context` `/clear` `/undo [force]` `/diff` `/skills` `/agents` `/tools` `/mcp` `/quit`
+
+While Codey works, commands that change or switch the session, and `/undo` and `/diff`,
+are refused. Other text waits in the input line until you press Enter after the run.
+
+### Side questions
+
+`/btw <question>` asks the model something without stopping the run. It sees the session
+and the run's progress so far, but it has no tools, so it can't read files or change
+anything. The answer is only shown on screen: the run doesn't see it and it isn't saved.
+You can ask one question at a time. A pending one survives the end or the cancelling of
+the run, and is dropped when you clear or switch the session. `/btw` works only in the TUI.
 
 ### Undo
 

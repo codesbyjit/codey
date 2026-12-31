@@ -6,12 +6,14 @@ use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
+use std::time::Instant;
 
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot::{self, error::TryRecvError};
 use tokio::task::JoinHandle;
+use tokio_util::task::AbortOnDropHandle;
 
 use crossterm::{
     event::{self, Event},
@@ -21,7 +23,7 @@ use crossterm::{
 
 use crate::agent::skills::{self, Skill};
 use crate::agent::{self, AgentEvent, ApprovalReply, Session};
-use crate::agent::{checkpoint, subagent};
+use crate::agent::{checkpoint, side_query, subagent};
 use crate::config::{Config, ConfirmationMode};
 use crate::mcp;
 use crate::provider::Provider;
@@ -39,6 +41,19 @@ pub enum Entry {
     },
     System(String),
     Error(String),
+    SideQuestion(String),
+    SideAnswer {
+        question: String,
+        answer: Result<String, String>,
+    },
+}
+
+/// A `/btw` question that is being answered. Dropping it aborts the request, so the
+/// answer can't turn up later.
+pub struct PendingSide {
+    question: String,
+    answer: oneshot::Receiver<Result<String, String>>,
+    _task: AbortOnDropHandle<()>,
 }
 
 pub struct PermissionPrompt {
@@ -46,6 +61,7 @@ pub struct PermissionPrompt {
     pub responder: tokio::sync::oneshot::Sender<ApprovalReply>,
     /// First visible line of the description. Drawing clamps it to the text.
     pub scroll: Cell<usize>,
+    pub guard: input::TypingGuard,
 }
 
 pub struct App {
@@ -62,7 +78,9 @@ pub struct App {
     pub cursor: usize,
     pub history: Vec<String>,
     pub history_index: Option<usize>,
-    pub scroll: u16,
+    /// First visible line, and its value at the end. Drawing keeps both up to date.
+    pub scroll: Cell<usize>,
+    pub max_scroll: Cell<usize>,
     pub auto_scroll: bool,
 
     pub running: bool,
@@ -80,9 +98,15 @@ pub struct App {
 
     pub active_subagents: Arc<AtomicUsize>,
     pub last_tool_index: Option<usize>,
+    /// The entry that the answer being streamed goes to.
+    pub answer_index: Option<usize>,
+    /// First entry of a run that isn't in the session: one in progress or cancelled.
+    pub run_start: Option<usize>,
+    pub side: Option<PendingSide>,
 }
 
 impl App {
+    /// Reads nothing from disk; `run` loads sessions, skills and instructions.
     fn new(
         provider: Arc<dyn Provider>,
         registry: Arc<ToolRegistry>,
@@ -91,23 +115,21 @@ impl App {
     ) -> Self {
         let (event_tx, event_rx) = mpsc::unbounded_channel();
 
-        let skills = skills::discover_skills(&workspace);
-        let instructions = agent::instructions::discover_instructions(&workspace);
-
         let mut app = Self {
-            sessions: agent::SessionManager::load_all(),
+            sessions: agent::SessionManager::new(),
             provider,
             registry,
             workspace: workspace.clone(),
             confirmation_mode,
-            skills: skills.clone(),
-            instructions: instructions.clone(),
+            skills: Vec::new(),
+            instructions: String::new(),
             entries: Vec::new(),
             input: String::new(),
             cursor: 0,
             history: Vec::new(),
             history_index: None,
-            scroll: 0,
+            scroll: Cell::new(0),
+            max_scroll: Cell::new(0),
             auto_scroll: true,
             running: false,
             should_quit: false,
@@ -121,6 +143,9 @@ impl App {
             permission: None,
             active_subagents: Arc::new(AtomicUsize::new(0)),
             last_tool_index: None,
+            answer_index: None,
+            run_start: None,
+            side: None,
         };
         app.push_system(format!(
             "Welcome to Codey. Type /help for commands. Workspace: {}",
@@ -137,6 +162,19 @@ impl App {
     pub fn scroll_to_bottom(&mut self) {
         self.auto_scroll = true;
     }
+
+    /// Empties the conversation for another session. A pending side question belongs
+    /// to the old one, so it goes too.
+    pub fn start_over(&mut self, message: String) {
+        self.entries.clear();
+        self.last_tool_index = None;
+        self.answer_index = None;
+        self.run_start = None;
+        self.push_system(message);
+        if self.side.take().is_some() {
+            self.push_system("The unanswered /btw question was dropped.");
+        }
+    }
 }
 
 pub async fn run() -> anyhow::Result<()> {
@@ -152,6 +190,9 @@ pub async fn run() -> anyhow::Result<()> {
     let workspace = config.workspace_path();
 
     let mut app = App::new(provider, registry, config.confirmation_mode, workspace);
+    app.sessions = agent::SessionManager::load_all();
+    app.skills = skills::discover_skills(&app.workspace);
+    app.instructions = agent::instructions::discover_instructions(&app.workspace);
     if mcp_count > 0 {
         app.push_system(format!("Loaded {mcp_count} MCP server definition(s)."));
     }
@@ -189,23 +230,28 @@ async fn app_loop(
 ) -> anyhow::Result<()> {
     loop {
         terminal.draw(|frame| ui::draw(frame, app))?;
+        if let Some(prompt) = app.permission.as_mut() {
+            prompt.guard.drawn(Instant::now());
+        }
 
         if app.should_quit {
+            if app.running {
+                cancel_run(app);
+            }
             break;
         }
 
+        // Looked up before the events are read: a run sends its result last, so by
+        // then all of its events are in the queue.
+        let finished = app.result_rx.as_mut().and_then(|rx| rx.try_recv().ok());
         while let Ok(event) = app.event_rx.try_recv() {
             handle_event(app, event);
         }
-
-        if let Some(rx) = app.result_rx.as_mut() {
-            while let Ok(session) = rx.try_recv() {
-                app.sessions.replace_current(session);
-                let _ = app.sessions.current().save();
-                app.running = false;
-                app.status = "ready".into();
-            }
+        if let Some(session) = finished {
+            finish_run(app, session);
+            let _ = app.sessions.current().save();
         }
+        collect_side_answer(app);
 
         if let Some(rx) = app.history_rx.as_mut() {
             let result = rx.try_recv();
@@ -221,15 +267,23 @@ async fn app_loop(
 
         if event::poll(std::time::Duration::from_millis(50))? {
             if let Event::Key(key) = event::read()? {
-                let submit = input::handle_key(app, key);
-                if submit && !app.running && app.permission.is_none() {
+                if input::handle_key(app, key, Instant::now()) {
                     let input = app.input.clone();
                     submit_input(app, &input).await;
                 }
             }
+        } else if let Some(prompt) = app.permission.as_mut() {
+            prompt.guard.no_key_waiting(Instant::now());
         }
     }
     Ok(())
+}
+
+fn finish_run(app: &mut App, session: Session) {
+    app.sessions.replace_current(session);
+    app.running = false;
+    app.run_start = None;
+    app.status = "ready".into();
 }
 
 fn handle_event(app: &mut App, event: AgentEvent) {
@@ -241,21 +295,26 @@ fn handle_event(app: &mut App, event: AgentEvent) {
             app.entries.push(Entry::User(s));
             app.scroll_to_bottom();
         }
+        // Other entries can come between two pieces of an answer, so it is found by
+        // its index and not by being last.
         AgentEvent::AssistantText(t) => {
-            if let Some(Entry::Assistant(existing)) = app.entries.last_mut() {
+            let index = app.answer_index;
+            if let Some(Entry::Assistant(existing)) = index.and_then(|i| app.entries.get_mut(i)) {
                 existing.push_str(&t);
             } else {
                 app.entries.push(Entry::Assistant(t));
+                app.answer_index = Some(app.entries.len() - 1);
             }
-            app.scroll_to_bottom();
         }
         AgentEvent::ClearAssistant => {
-            if let Some(Entry::Assistant(_)) = app.entries.last() {
-                app.entries.pop();
-                app.scroll_to_bottom();
+            // No other index needs to move: a tool call ends the answer before it, so
+            // a call that is still waiting for its result is always above the answer.
+            if let Some(index) = app.answer_index.take() {
+                app.entries.remove(index);
             }
         }
         AgentEvent::ToolCall { name, summary } => {
+            app.answer_index = None;
             app.entries.push(Entry::Tool {
                 name,
                 summary,
@@ -263,23 +322,22 @@ fn handle_event(app: &mut App, event: AgentEvent) {
                 is_error: false,
             });
             app.last_tool_index = Some(app.entries.len() - 1);
-            app.scroll_to_bottom();
         }
         AgentEvent::ToolResult {
             name,
             output,
             is_error,
         } => {
-            if let Some(index) = app.last_tool_index.take() {
-                if let Some(Entry::Tool { name: n, .. }) = app.entries.get(index) {
-                    let n = n.clone();
-                    app.entries[index] = Entry::Tool {
-                        name: n,
-                        summary: String::new(),
-                        output,
-                        is_error,
-                    };
-                }
+            app.answer_index = None;
+            let index = app.last_tool_index.take();
+            if let Some(Entry::Tool {
+                output: o,
+                is_error: e,
+                ..
+            }) = index.and_then(|i| app.entries.get_mut(i))
+            {
+                *o = output;
+                *e = is_error;
             } else {
                 app.entries.push(Entry::Tool {
                     name,
@@ -288,25 +346,25 @@ fn handle_event(app: &mut App, event: AgentEvent) {
                     is_error,
                 });
             }
-            app.scroll_to_bottom();
         }
         AgentEvent::Error(s) => {
+            app.answer_index = None;
             app.entries.push(Entry::Error(s));
             app.status = "error".into();
-            app.scroll_to_bottom();
         }
         AgentEvent::Notice(s) => {
             // Tabs would not be drawn at all.
             app.push_system(s.replace('\t', "    "));
         }
         AgentEvent::Finished(_) => {
+            app.answer_index = None;
             app.status = "ready".into();
         }
         AgentEvent::Cancelled => {
+            app.answer_index = None;
             app.entries.push(Entry::System("Run cancelled.".into()));
             app.status = "ready".into();
             app.running = false;
-            app.scroll_to_bottom();
         }
         AgentEvent::PermissionRequest {
             description,
@@ -316,9 +374,106 @@ fn handle_event(app: &mut App, event: AgentEvent) {
                 description,
                 responder,
                 scroll: Cell::new(0),
+                guard: input::TypingGuard::default(),
             });
             app.status = "awaiting permission…".into();
         }
+    }
+}
+
+/// Sends a `/btw` question to the model in the background. Returns false if it wasn't
+/// sent and the user may want to try the same text again.
+pub fn ask_side_question(app: &mut App, question: &str) -> bool {
+    if question.is_empty() {
+        app.push_system("Usage: /btw <question>");
+        return true;
+    }
+    if app.side.is_some() {
+        app.push_system("Still answering the previous /btw question. Try again in a moment.");
+        return false;
+    }
+    let session = app.sessions.current();
+    let budget = session.context().budget();
+    let messages = match side_query::build_messages(&transcript(app), app.running, question, budget)
+    {
+        Ok(messages) => messages,
+        Err(message) => {
+            app.push_system(message);
+            return false;
+        }
+    };
+    let (provider, model) = (app.provider.clone(), session.model().to_string());
+    let (tx, rx) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        let _ = tx.send(side_query::ask(provider, model, messages, side_query::TIME_LIMIT).await);
+    });
+    app.side = Some(PendingSide {
+        question: question.to_string(),
+        answer: rx,
+        _task: AbortOnDropHandle::new(task),
+    });
+    app.entries.push(Entry::SideQuestion(question.to_string()));
+    app.scroll_to_bottom();
+    true
+}
+
+/// The conversation for a side question: the session's messages, and the entries of a
+/// run that the session doesn't have.
+fn transcript(app: &App) -> Vec<String> {
+    let messages = app.sessions.current().context().messages();
+    let mut parts: Vec<String> = messages
+        .iter()
+        .map(|m| match m.role.as_str() {
+            "user" => format!("User: {}", m.content),
+            "assistant" => format!("Codey: {}", m.content),
+            _ => m.content.clone(),
+        })
+        .collect();
+    let Some(start) = app.run_start else {
+        return parts;
+    };
+    for entry in app.entries.iter().skip(start) {
+        parts.push(match entry {
+            Entry::User(text) => format!("User: {text}"),
+            Entry::Assistant(text) => format!("Codey: {text}"),
+            Entry::Error(text) => format!("Error: {text}"),
+            Entry::Tool {
+                name,
+                summary,
+                output,
+                ..
+            } => {
+                let output = if output.is_empty() {
+                    "(none so far)"
+                } else {
+                    output
+                };
+                format!("Codey used the tool `{name}` with {summary}\nResult: {output}")
+            }
+            Entry::System(_) | Entry::SideQuestion(_) | Entry::SideAnswer { .. } => continue,
+        });
+    }
+    if !app.running {
+        parts.push("[The user cancelled this run before it was done.]".into());
+    }
+    parts
+}
+
+fn collect_side_answer(app: &mut App) {
+    let Some(side) = app.side.as_mut() else {
+        return;
+    };
+    let answer = match side.answer.try_recv() {
+        Ok(answer) => answer,
+        Err(TryRecvError::Empty) => return,
+        Err(TryRecvError::Closed) => Err("The side question failed unexpectedly.".into()),
+    };
+    if let Some(side) = app.side.take() {
+        app.entries.push(Entry::SideAnswer {
+            question: side.question,
+            // Tabs would not be drawn at all.
+            answer: answer.map(|text| text.replace('\t', "    ")),
+        });
     }
 }
 
@@ -340,16 +495,18 @@ async fn submit_input(app: &mut App, raw: &str) {
     }
 
     if input.starts_with('/') {
-        commands::handle_command(app, input);
-        app.input.clear();
-        app.cursor = 0;
+        if commands::handle_command(app, input) {
+            app.input.clear();
+            app.cursor = 0;
+        }
         return;
     }
 
     if app.running {
-        app.push_system("Codey is busy. Wait or press Ctrl-C to cancel.");
-        app.input.clear();
-        app.cursor = 0;
+        app.push_system(
+            "Codey is busy. Your text stays in the input line: press Enter again when the run \
+             is done, or Ctrl-C to cancel it. /btw <question> asks something on the side.",
+        );
         return;
     }
 
@@ -361,6 +518,7 @@ async fn submit_input(app: &mut App, raw: &str) {
     app.history.push(input.to_string());
     app.history_index = None;
 
+    app.run_start = Some(app.entries.len());
     app.entries.push(Entry::User(input.to_string()));
     app.scroll_to_bottom();
     app.input.clear();
@@ -413,13 +571,65 @@ async fn submit_input(app: &mut App, raw: &str) {
     app.status = "thinking…".into();
 }
 
+/// Stops the run. A side question is separate and stays pending.
 pub fn cancel_run(app: &mut App) {
     if let Some(task) = app.agent_task.take() {
         task.abort();
     }
+    // Show what the run did up to now, then drop its channels: the task may still
+    // send something before it stops, which must not reach the next run.
+    while let Ok(event) = app.event_rx.try_recv() {
+        handle_event(app, event);
+    }
+    (app.event_tx, app.event_rx) = mpsc::unbounded_channel();
+    app.result_rx = None;
     app.running = false;
     app.permission = None;
+    app.last_tool_index = None;
+    app.answer_index = None;
     app.status = "ready".into();
+    app.push_system("Cancelled.");
+}
+
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+    use crate::agent::side_query::testing::FakeProvider;
+
+    /// An app that touches neither the real sessions nor the real config.
+    pub fn app() -> App {
+        app_with(Arc::new(FakeProvider::default()))
+    }
+
+    pub fn app_with(provider: Arc<FakeProvider>) -> App {
+        let mut app = App::new(
+            provider,
+            Arc::new(ToolRegistry::new()),
+            ConfirmationMode::Manual,
+            PathBuf::from("/nonexistent"),
+        );
+        app.entries.clear();
+        app
+    }
+
+    pub fn text(text: &str) -> AgentEvent {
+        AgentEvent::AssistantText(text.into())
+    }
+
+    pub fn call(name: &str) -> AgentEvent {
+        AgentEvent::ToolCall {
+            name: name.into(),
+            summary: format!("args of {name}"),
+        }
+    }
+
+    pub fn result(name: &str) -> AgentEvent {
+        AgentEvent::ToolResult {
+            name: name.into(),
+            output: format!("output of {name}"),
+            is_error: false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -438,5 +648,238 @@ mod tests {
         let last = session.context().messages().last().unwrap();
         assert!(last.content.contains("reverted"), "{}", last.content);
         assert!(last.content.contains("fix it"));
+    }
+
+    use super::testing::{app, app_with, call, result, text};
+    use crate::agent::side_query::testing::FakeProvider;
+
+    /// The entries as `kind:text`.
+    fn shown(app: &App) -> Vec<String> {
+        app.entries
+            .iter()
+            .map(|entry| match entry {
+                Entry::User(t) => format!("user:{t}"),
+                Entry::Assistant(t) => format!("codey:{t}"),
+                Entry::Tool { name, output, .. } => format!("{name}:{output}"),
+                Entry::System(t) => format!("system:{t}"),
+                Entry::Error(t) => format!("error:{t}"),
+                Entry::SideQuestion(q) => format!("btw:{q}"),
+                Entry::SideAnswer { answer, .. } => match answer {
+                    Ok(t) => format!("side:{t}"),
+                    Err(t) => format!("side error:{t}"),
+                },
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_entry_in_the_middle_of_a_streamed_answer_does_not_split_it() {
+        let mut app = app();
+        handle_event(&mut app, text("one "));
+        app.push_system("aside");
+        handle_event(&mut app, text("two"));
+        assert_eq!(shown(&app), ["codey:one two", "system:aside"]);
+    }
+
+    #[test]
+    fn a_discarded_answer_is_removed_from_above_an_aside() {
+        let mut app = app();
+        handle_event(&mut app, text("stale"));
+        app.push_system("aside");
+        handle_event(&mut app, AgentEvent::ClearAssistant);
+        handle_event(&mut app, call("read_file"));
+        handle_event(&mut app, result("read_file"));
+        assert_eq!(
+            shown(&app),
+            ["system:aside", "read_file:output of read_file"]
+        );
+    }
+
+    /// Makes an answer to a pending side question arrive now.
+    fn side_answer(app: &mut App) {
+        let (tx, rx) = oneshot::channel();
+        tx.send(Ok("side".into())).unwrap();
+        app.side = Some(PendingSide {
+            question: "why?".into(),
+            answer: rx,
+            _task: AbortOnDropHandle::new(tokio::spawn(async {})),
+        });
+        collect_side_answer(app);
+        assert!(app.side.is_none());
+    }
+
+    async fn collected(app: &mut App) {
+        for _ in 0..500 {
+            collect_side_answer(app);
+            if app.side.is_none() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        panic!("no answer arrived");
+    }
+
+    #[tokio::test]
+    async fn side_answers_do_not_disturb_the_run() {
+        // At every point of a run, with and without the question's own entry.
+        let events = || {
+            vec![
+                text("Let me "),
+                text("look."),
+                AgentEvent::ClearAssistant,
+                call("read_file"),
+                result("read_file"),
+                text("It is "),
+                text("fine."),
+                AgentEvent::Finished("It is fine.".into()),
+            ]
+        };
+        for asked in 0..=events().len() {
+            for answered in asked..=events().len() {
+                let mut app = app();
+                for (i, event) in events().into_iter().enumerate() {
+                    if i == asked {
+                        app.entries.push(Entry::SideQuestion("why?".into()));
+                    }
+                    if i == answered {
+                        side_answer(&mut app);
+                    }
+                    handle_event(&mut app, event);
+                }
+                let mut run = shown(&app);
+                run.retain(|entry| !entry.starts_with("side:") && !entry.starts_with("btw:"));
+                assert_eq!(
+                    run,
+                    ["read_file:output of read_file", "codey:It is fine."],
+                    "asked before event {asked}, answered before event {answered}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_answer_after_a_subagents_answer_is_a_new_entry() {
+        let mut app = app();
+        handle_event(&mut app, call("delegate_subagent"));
+        handle_event(&mut app, text("from the subagent"));
+        handle_event(&mut app, AgentEvent::Finished(String::new()));
+        handle_event(&mut app, result("delegate_subagent"));
+        handle_event(&mut app, text("from Codey"));
+        assert_eq!(
+            shown(&app)[1..],
+            ["codey:from the subagent", "codey:from Codey"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_side_question_knows_the_run_and_leaves_no_trace() {
+        let provider = FakeProvider::replying(r#"{"type":"final","content":"soon"}"#);
+        let mut app = app_with(provider.clone());
+        app.sessions.current_mut().add_user_message("earlier task");
+        app.sessions
+            .current_mut()
+            .add_assistant_message("earlier answer");
+        let before = app.sessions.current().context().len();
+        app.running = true;
+        app.run_start = Some(app.entries.len());
+        app.entries.push(Entry::User("current task".into()));
+        handle_event(&mut app, call("read_file"));
+        handle_event(&mut app, result("read_file"));
+        handle_event(&mut app, call("run_command"));
+
+        submit_input(&mut app, "/btw  how   long? ").await;
+        assert!(app.running, "the run goes on");
+        assert_eq!(shown(&app).last().unwrap(), "btw:how   long?");
+        collected(&mut app).await;
+        assert_eq!(shown(&app).last().unwrap(), "side:soon");
+
+        assert_eq!(app.sessions.current().context().len(), before);
+        let requests = provider.requests.lock().unwrap();
+        let prompt = &requests[0].messages.last().unwrap().content;
+        let mut rest = prompt.as_str();
+        for part in [
+            "User: earlier task",
+            "Codey: earlier answer",
+            "User: current task",
+            "args of read_file",
+            "output of read_file",
+            "args of run_command\nResult: (none so far)",
+            "still working",
+            "how   long?",
+        ] {
+            let at = rest
+                .find(part)
+                .unwrap_or_else(|| panic!("{part}\n{prompt}"));
+            rest = &rest[at..];
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_run_is_still_known_to_side_questions() {
+        let mut app = app();
+        app.running = true;
+        app.run_start = Some(0);
+        app.entries.push(Entry::User("current task".into()));
+        cancel_run(&mut app);
+        let parts = transcript(&app);
+        assert_eq!(parts[0], "User: current task");
+        assert!(parts[1].contains("cancelled"));
+
+        // A finished one is in the session, so it isn't repeated.
+        app.running = true;
+        let mut session = app.sessions.current().clone();
+        session.add_user_message("current task");
+        finish_run(&mut app, session);
+        assert_eq!(transcript(&app), ["User: current task"]);
+    }
+
+    #[tokio::test]
+    async fn a_pending_question_outlives_the_run_but_not_the_session() {
+        let mut app = app();
+        assert!(ask_side_question(&mut app, "why?"));
+        app.running = true;
+        cancel_run(&mut app);
+        assert!(app.side.is_some());
+        let session = app.sessions.current().clone();
+        finish_run(&mut app, session);
+        collect_side_answer(&mut app);
+        assert!(app.side.is_some());
+
+        // One at a time, and the second one isn't lost.
+        app.input = "/btw and this?".into();
+        submit_input(&mut app, "/btw and this?").await;
+        assert_eq!(app.input, "/btw and this?");
+
+        app.start_over("Started session 2.".into());
+        assert!(app.side.is_none());
+        collect_side_answer(&mut app);
+        assert_eq!(shown(&app).len(), 2);
+        assert!(shown(&app)[1].contains("dropped"));
+    }
+
+    #[tokio::test]
+    async fn text_entered_during_a_run_stays_in_the_input_line() {
+        let mut app = app();
+        app.running = true;
+        for input in ["fix the tests", "/new", "/nonsense"] {
+            app.input = input.into();
+            submit_input(&mut app, input).await;
+            assert_eq!(app.input, input);
+            assert_eq!(app.sessions.len(), 1);
+        }
+        assert!(shown(&app)[0].contains("busy"));
+        assert!(app.history.is_empty());
+    }
+
+    #[tokio::test]
+    async fn nothing_from_a_cancelled_run_arrives_later() {
+        let mut app = app();
+        app.running = true;
+        let run = app.event_tx.clone();
+        run.send(text("before")).unwrap();
+        cancel_run(&mut app);
+        assert!(run.send(text("late")).is_err());
+        assert!(app.event_rx.try_recv().is_err());
+        assert_eq!(shown(&app), ["codey:before", "system:Cancelled."]);
     }
 }

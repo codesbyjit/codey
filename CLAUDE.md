@@ -42,6 +42,8 @@ To run the whole loop without a real model, set `CODEY_API_KEY` to any value and
 
 **Checkpoints sit outside the loop.** `submit_input` and `run_headless` both call `checkpoint::begin_turn` and `end_turn` around `run_agent`, on `Session::workspace()`. Cancelling aborts the task, so dropping the `Turn` takes the end snapshot on another thread; after a crash, the next turn, `/undo`, or `/diff` takes it. A snapshot can't see ignored files, so each turn records which paths it couldn't see at the start, and undo never deletes or overwrites one of those unless `before_write` saved its earlier state. All git calls go through `Store::run`, which shuts out the user's git configuration and `GIT_*` variables. Running Codey in this repo creates `.codey/history/` here.
 
+**The TUI stays usable during a run.** `app.sessions.current()` is then the state from before the run, and `finish_run` overwrites it, so nothing may change it meanwhile; that is what `ALLOWED_WHILE_BUSY` (`tui/commands.rs`) is for. `/btw` therefore adds the entries since `run_start` to the session's messages. `cancel_run` replaces the event channel, so a cancelled run can't reach the next one. Because people type during runs, a permission prompt takes no answer until typing has paused for a second (`TypingGuard`, `tui/input.rs`); until then keys go to the input line.
+
 ## Where the code differs from the docs
 
 Checked by running the binary at commit b1cad86. Delete an entry when you fix it.
@@ -57,5 +59,5 @@ Checked by running the binary at commit b1cad86. Delete an entry when you fix it
 
 ## Repository notes
 
-- Keep AGENTS.md under 8,000 bytes (about 6,900 now). Codey puts it in its own system prompt and cuts it at that size with `String::truncate`, which panics if the cut lands inside a multi-byte character such as `→`. AGENTS.md files in parent directories count toward the same limit.
+- Keep AGENTS.md under 8,000 bytes (about 7,200 now). Codey puts it in its own system prompt and cuts it at that size with `String::truncate`, which panics if the cut lands inside a multi-byte character such as `→`. AGENTS.md files in parent directories count toward the same limit.
 - `docs/` is gitignored, although one design spec in it is tracked, so new files there won't show up in `git status`.

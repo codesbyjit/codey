@@ -29,6 +29,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
         Some("/undo") | Some("/diff") => return history(&args),
+        // As a task it would run with every tool and no prompts.
+        Some(other) if other.split_whitespace().next() == Some("/btw") => {
+            eprintln!("/btw works only in the TUI: it asks about the session that is open there. Start it with `codey`.");
+            std::process::exit(1);
+        }
         Some(other) if other.starts_with('-') => {
             eprintln!("Unknown flag: {other}");
             print_help();

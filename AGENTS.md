@@ -26,6 +26,7 @@ src/
     loop_.rs           The agent loop: stream → decide → tool/subagent → repeat.
     checkpoint.rs      Per-turn snapshots in a shadow git repo; undo() and diff().
     context.rs         Conversation + token estimation + budget/truncation.
+    side_query.rs      `/btw`: one model call without tools, outside any session.
     session.rs         Session (JSON persistence) and SessionManager.
     prompt.rs          build_system_prompt + base_persona (the Claude-like system prompt).
     skills.rs          discover_skills, select_for_task (selective loading).
@@ -64,7 +65,9 @@ user ─▶ context ─▶ model ─▶ decision
 3. `submit_input` clones the current `Session`, spawns the agent task, and stores a
    `result_rx` to collect the updated session on completion.
 4. Live answer text arrives as `AgentEvent::AssistantText` and is appended to the
-   latest assistant entry.
+   entry at `answer_index`, which need not be the last one.
+5. `/btw` runs `side_query::ask` on its own task. The answer is only shown; it never
+   enters a session, and switching sessions drops it.
 
 ## Agent loop details
 
@@ -104,7 +107,8 @@ user ─▶ context ─▶ model ─▶ decision
   `classify` in agent/approval.rs, or its calls are treated as network access.
 - **Add a provider**: implement `provider::Provider` and add a branch in
   `create_provider`. Reuse `parse_decision` / `StreamingAnswerExtractor`.
-- **Add a slash command**: add an arm in `tui/commands.rs::handle_command`.
+- **Add a slash command**: add an arm in `tui/commands.rs::handle_command`. It is
+  refused during a run unless it is also in `ALLOWED_WHILE_BUSY`.
 - **Add a skill**: drop a `SKILL.md` (with optional YAML frontmatter) under
   `.codey/skills/<name>/` or `~/.config/codey/skills/<name>/`.
 - **Add a subagent**: add a `SubagentDef` in `agent/subagent.rs::builtin_subagents`.
