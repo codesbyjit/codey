@@ -5,6 +5,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::approval::AllowRules;
 use super::context::Context;
 use crate::config;
 use crate::storage;
@@ -27,6 +28,8 @@ pub struct Session {
     model: String,
     provider: String,
     context: Context,
+    /// Shared by clones, so rules outlive a cancelled run. Never saved to disk.
+    allow_rules: AllowRules,
 }
 
 impl Session {
@@ -39,6 +42,7 @@ impl Session {
             model: config::DEFAULT_MODEL.to_string(),
             provider: "openrouter".to_string(),
             context: Context::new().with_budget(config::DEFAULT_CONTEXT_WINDOW),
+            allow_rules: AllowRules::default(),
         }
     }
 
@@ -76,6 +80,15 @@ impl Session {
 
     pub fn context_mut(&mut self) -> &mut Context {
         &mut self.context
+    }
+
+    pub fn allow_rules(&self) -> &AllowRules {
+        &self.allow_rules
+    }
+
+    /// Makes this session share another session's allow rules (used by subagents).
+    pub fn set_allow_rules(&mut self, rules: AllowRules) {
+        self.allow_rules = rules;
     }
 
     pub fn add_user_message(&mut self, content: impl Into<String>) {
@@ -157,6 +170,7 @@ impl Session {
             model: file.model,
             provider: file.provider,
             context,
+            allow_rules: AllowRules::default(),
         }))
     }
 
@@ -276,5 +290,27 @@ impl SessionManager {
 impl Default for SessionManager {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::approval::AllowRule;
+
+    #[test]
+    fn allow_rules_belong_to_one_session_and_are_shared_with_its_clones() {
+        let rule = AllowRule::Command("cargo test".into());
+        let mut sessions = SessionManager::new();
+
+        // A run works on a clone; a cancelled run never hands it back.
+        sessions.current().clone().allow_rules().allow(rule.clone());
+        assert!(sessions.current().allow_rules().allows(&rule));
+
+        sessions.new_session();
+        assert!(!sessions.current().allow_rules().allows(&rule));
+
+        assert!(sessions.previous());
+        assert!(sessions.current().allow_rules().allows(&rule));
     }
 }

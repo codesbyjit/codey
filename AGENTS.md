@@ -22,6 +22,7 @@ src/
     shell.rs           async run_command with timeout, kill_on_drop, danger heuristic.
   agent/
     mod.rs             AgentEvent enum, run_agent re-export, MAX_ITERATIONS, DELEGATE_TOOL.
+    approval.rs        Approval policy: decide() from mode, session allow rules, and tool call.
     loop_.rs           The agent loop: stream → decide → tool/subagent → repeat.
     context.rs         Conversation + token estimation + budget/truncation.
     session.rs         Session (JSON persistence) and SessionManager.
@@ -34,7 +35,7 @@ src/
   tui/
     mod.rs             App state, event loop, handle_event, submit_input, cancel_run.
     ui.rs              Rendering: messages, input, status bar, help, permission overlay.
-    input.rs           Keyboard handling (Enter, Ctrl-C, scroll, history, permission y/n).
+    input.rs           Keyboard handling (Enter, Ctrl-C, scroll, history, permission y/a/n).
     commands.rs        Slash command handling.
 docs/superpowers/specs/  Design specs (e.g. the Claude-like agent design).
 ```
@@ -72,8 +73,10 @@ user ─▶ context ─▶ model ─▶ decision
 - **Decision parsing** (`parse_decision`) is intentionally forgiving and handles:
   strict JSON, fenced ```json, first `{...}` object, Claude-style XML
   `<tool_call>`, inline `content`/loose JSON, and plain prose (treated as final).
-- **Permissions**: risky tools request confirmation via a oneshot
-  `PermissionRequest`; the TUI answers with `y`/`n`. Headless mode skips prompts.
+- **Permissions**: `approval::decide` applies `confirmation_mode` (`manual`,
+  `auto-safe`, `auto-all`) and the session's allow rules. If it says ask, the loop
+  sends a `PermissionRequest`; the TUI answers `y` (once), `a` (for this session),
+  or `n`. Headless mode never asks, whatever the mode.
 - **Subagents**: the `delegate_subagent` tool hands work to a specialized
   subagent (`run_subagent`) with depth/token limits.
 - **Context**: token budget is tracked; at >90% the context is compacted
@@ -91,7 +94,8 @@ user ─▶ context ─▶ model ─▶ decision
 
 - **Add a tool**: implement `tools::Tool` and register it in
   `builtin_registry()` (tools/mod.rs). Unknown tool names already surface a
-  model-readable error, so no loop changes are needed.
+  model-readable error, so no loop changes are needed. Also add the name to
+  `classify` in agent/approval.rs, or its calls are treated as network access.
 - **Add a provider**: implement `provider::Provider` and add a branch in
   `create_provider`. Reuse `parse_decision` / `StreamingAnswerExtractor`.
 - **Add a slash command**: add an arm in `tui/commands.rs::handle_command`.

@@ -38,7 +38,7 @@ To run the whole loop without a real model, set `CODEY_API_KEY` to any value and
 
 **Sessions don't record the model's tool calls.** They hold user messages, tool results, and final answers. On the next step the model sees the result of `read_file` but not which path it asked for.
 
-**Each tool decides whether to ask permission.** The TUI asks when `Tool::requires_confirmation` returns true: always for `write_file` and `edit_file`, and for `run_command` when `is_dangerous` (`tools/shell.rs`) matches. `is_dangerous` returns early on a safe prefix, so `ls && rm -rf x` runs without asking. Headless mode never asks, so `cargo run -- "..."` from this directory can edit this repo or run any command unprompted. Tools aren't confined to the workspace: `resolve_path` accepts absolute paths, and only tests call `is_within`.
+**One policy decides when to ask permission.** `decide` (`agent/approval.rs`) takes the mode, the session's allow rules, and the call; `Tool::requires_confirmation` and `is_dangerous` (`tools/shell.rs`) no longer affect prompts. `manual` (the default) asks for every write, shell command, and network call, plus anything outside the workspace, reads included; `auto-safe` drops the prompt for writes inside the workspace; `auto-all` never asks. `classify` matches built-in tools by name and must read path arguments as the tools do; any other registered tool counts as network. Allow rules live in memory in a handle that a `Session`'s clones and subagents share. Headless mode never asks, so `cargo run -- "..."` from this directory can edit this repo or run any command unprompted. The policy only prompts: tools themselves aren't confined to the workspace.
 
 ## Where the code differs from the docs
 
@@ -46,7 +46,6 @@ Checked by running the binary at commit b1cad86. Delete an entry when you fix it
 
 - **`model` / `CODEY_MODEL` is ignored.** `Session::new()` hardcodes `DEFAULT_MODEL`, and the loop sends `session.model()`. Only `/model` in the TUI changes it.
 - **`context_window` is ignored.** Sessions always use `DEFAULT_CONTEXT_WINDOW` (128,000).
-- **`confirmation_mode` is ignored.** It is passed all the way to `run_agent`, which discards it.
 - **`workspace` only affects where AGENTS.md and skills are looked up.** Tools run in the current directory, from `Session::workspace()`.
 - **Sessions aren't saved on a fresh machine.** `ensure_dir` creates only the parent of the path it's given, so the `sessions/` data directory is never created, and callers discard the error from `save()`. When the directory does exist, the TUI resumes whichever session `read_dir` returns last, which may not be the newest.
 - **`provider = "anthropic"` doesn't work with its default URL.** `create_provider` returns the same OpenAI-style client for every provider name, and that client can't use the Messages API that `default_base_url_for("anthropic")` points to. Changing the URL to Anthropic's OpenAI-compatible endpoint (`https://api.anthropic.com/v1/chat/completions`) isn't enough: Claude 4.7 and later reject a `temperature` below 1, and `run_agent` always sends 0.2 (from Anthropic's docs, not tested against the live API).
@@ -56,5 +55,5 @@ Checked by running the binary at commit b1cad86. Delete an entry when you fix it
 
 ## Repository notes
 
-- Keep AGENTS.md under 8,000 bytes (about 6,100 now). Codey puts it in its own system prompt and cuts it at that size with `String::truncate`, which panics if the cut lands inside a multi-byte character such as `→`. AGENTS.md files in parent directories count toward the same limit.
+- Keep AGENTS.md under 8,000 bytes (about 6,500 now). Codey puts it in its own system prompt and cuts it at that size with `String::truncate`, which panics if the cut lands inside a multi-byte character such as `→`. AGENTS.md files in parent directories count toward the same limit.
 - `docs/` is gitignored, although one design spec in it is tracked, so new files there won't show up in `git status`.

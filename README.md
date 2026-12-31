@@ -11,7 +11,7 @@ talks to an OpenRouter-compatible model.
 - **Headless mode** — `codey "your task"` streams the answer to stdout and saves
   the session.
 - **Tool use** — list/read/write/edit files, search the codebase, and run shell
-  commands, with confirmation before risky actions.
+  commands, with a choice of when to ask for confirmation in the TUI.
 - **Sessions** — persistent conversation history you can switch between
   (`/new`, `/sessions`, `/session`, `/prev`, `/next`, `/clear`).
 - **Skills & AGENTS.md** — repository instructions and skills are discovered
@@ -65,7 +65,7 @@ codey --version      # show version
 | `Ctrl-C` | cancel a running agent / quit when idle |
 | `Ctrl-L` | clear the input line |
 | `PageUp` / `PageDn` | scroll the conversation |
-| `y` / `n` | answer a permission prompt |
+| `y` / `a` / `n` | permission prompt: allow once / allow for this session / deny |
 | `/help` | show available commands |
 
 ### Slash commands
@@ -93,7 +93,24 @@ codey --version      # show version
 | `base_url` | OpenRouter chat completions | API endpoint |
 | `context_window` | `128000` | token budget for context compaction |
 | `workspace` | current dir | root the agent operates in |
-| `confirmation_mode` | `dangerous` | `always`, `never`, `dangerous` |
+| `confirmation_mode` | `manual` | when the TUI asks first: `manual`, `auto-safe`, or `auto-all` |
+
+### Confirmation modes
+
+- `manual` asks before every write, shell command, and network call, and before
+  touching any path outside the workspace, reads included.
+- `auto-safe` is the same, but writes inside the workspace don't ask.
+- `auto-all` never asks.
+
+External (MCP) tools count as network calls. The older names still work: `always` and
+`dangerous` mean `manual`, and `never` means `auto-all`. Unknown names mean `manual`.
+
+"Allow for this session" covers only that exact command, that tool inside the
+workspace, that tool on that exact outside path, or that external tool. It is
+forgotten when Codey exits.
+
+**Headless mode (`codey "your task"`) never asks, whatever the mode**, because nobody
+is there to answer. It can edit files and run any command unprompted.
 
 ## Development
 

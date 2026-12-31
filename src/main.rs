@@ -122,6 +122,7 @@ async fn run_headless(prompt: &str) -> Result<(), Box<dyn std::error::Error>> {
         &system_prompt,
         &tx,
         config.confirmation_mode,
+        // Headless: nobody is there to answer, so no mode asks.
         true,
         0,
         Arc::new(AtomicUsize::new(0)),
@@ -168,12 +169,12 @@ fn setup() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         base_url
     };
-    let confirmation = ask("Confirmation mode [dangerous]", "dangerous")?;
-    let confirmation_mode = match confirmation.to_lowercase().as_str() {
-        "always" => ConfirmationMode::Always,
-        "never" => ConfirmationMode::Never,
-        _ => ConfirmationMode::Dangerous,
-    };
+    let confirmation_mode = ask("Confirmation mode (manual, auto-safe, auto-all)", "manual")?
+        .parse()
+        .unwrap_or_else(|e| {
+            println!("{e} Using manual.");
+            ConfirmationMode::Manual
+        });
 
     let config = codey::config::Config {
         provider,

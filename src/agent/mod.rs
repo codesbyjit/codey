@@ -1,3 +1,4 @@
+pub mod approval;
 pub mod context;
 pub mod instructions;
 pub mod loop_;
@@ -8,6 +9,7 @@ pub mod subagent;
 
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
 
+pub use approval::ApprovalReply;
 pub use loop_::run_agent;
 pub use session::{Session, SessionManager};
 
@@ -45,7 +47,7 @@ pub enum AgentEvent {
 
     PermissionRequest {
         description: String,
-        responder: oneshot::Sender<bool>,
+        responder: oneshot::Sender<ApprovalReply>,
     },
 }
 

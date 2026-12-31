@@ -5,15 +5,40 @@ use std::path::{Path, PathBuf};
 pub const DEFAULT_MODEL: &str = "openrouter/free";
 pub const DEFAULT_CONTEXT_WINDOW: usize = 128_000;
 
+/// When the TUI asks before running a tool. See `agent::approval` for the policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case", from = "String")]
 pub enum ConfirmationMode {
     #[default]
-    Dangerous,
+    Manual,
 
-    Always,
+    AutoSafe,
 
-    Never,
+    AutoAll,
+}
+
+impl std::str::FromStr for ConfirmationMode {
+    type Err = String;
+
+    /// Also accepts the names used before the three modes existed.
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        match name.trim().to_lowercase().as_str() {
+            "manual" | "always" | "dangerous" => Ok(Self::Manual),
+            "auto-safe" => Ok(Self::AutoSafe),
+            "auto-all" | "never" => Ok(Self::AutoAll),
+            other => Err(format!(
+                "Unknown confirmation mode `{other}` (expected manual, auto-safe, or auto-all)."
+            )),
+        }
+    }
+}
+
+/// Unknown names become `Manual`: a parse error here would make `load_from_disk`
+/// discard the whole config, API key included.
+impl From<String> for ConfirmationMode {
+    fn from(name: String) -> Self {
+        name.parse().unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,7 +74,7 @@ impl Default for Config {
             base_url: default_base_url(),
             context_window: DEFAULT_CONTEXT_WINDOW,
             workspace: None,
-            confirmation_mode: ConfirmationMode::Dangerous,
+            confirmation_mode: ConfirmationMode::Manual,
         }
     }
 }
@@ -117,29 +142,33 @@ impl Config {
     }
 
     fn apply_env(&mut self) {
-        if let Ok(v) = std::env::var("CODEY_PROVIDER") {
+        self.apply_vars(|key| std::env::var(key));
+    }
+
+    fn apply_vars(&mut self, var: impl Fn(&str) -> Result<String, std::env::VarError>) {
+        if let Ok(v) = var("CODEY_PROVIDER") {
             self.provider = v;
         }
-        if let Ok(v) = std::env::var("CODEY_API_KEY") {
+        if let Ok(v) = var("CODEY_API_KEY") {
             self.api_key = v;
         }
-        if let Ok(v) = std::env::var("CODEY_MODEL") {
+        if let Ok(v) = var("CODEY_MODEL") {
             self.model = v;
         }
-        if let Ok(v) = std::env::var("CODEY_BASE_URL") {
+        if let Ok(v) = var("CODEY_BASE_URL") {
             self.base_url = v;
         }
-        if let Ok(v) = std::env::var("CODEY_CONTEXT_WINDOW") {
+        if let Ok(v) = var("CODEY_CONTEXT_WINDOW") {
             if let Ok(n) = v.parse::<usize>() {
                 self.context_window = n;
             }
         }
-        if let Ok(v) = std::env::var("CODEY_WORKSPACE") {
+        if let Ok(v) = var("CODEY_WORKSPACE") {
             self.workspace = Some(PathBuf::from(v));
         }
-        if let Ok(v) = std::env::var("CODEY_CONFIRMATION_MODE") {
-            if let Ok(mode) = serde_json::from_value(serde_json::json!(v)) {
-                self.confirmation_mode = mode;
+        if let Ok(v) = var("CODEY_CONFIRMATION_MODE") {
+            if !v.trim().is_empty() {
+                self.confirmation_mode = v.into();
             }
         }
     }
@@ -238,5 +267,71 @@ mod tests {
         assert_eq!(config.provider, "openai");
         std::env::remove_var("CODEY_MODEL");
         std::env::remove_var("CODEY_PROVIDER");
+    }
+
+    const MODE_NAMES: &[(&str, ConfirmationMode)] = &[
+        ("manual", ConfirmationMode::Manual),
+        ("auto-safe", ConfirmationMode::AutoSafe),
+        ("auto-all", ConfirmationMode::AutoAll),
+        ("always", ConfirmationMode::Manual),
+        ("dangerous", ConfirmationMode::Manual),
+        ("never", ConfirmationMode::AutoAll),
+        ("no-such-mode", ConfirmationMode::Manual),
+    ];
+
+    #[test]
+    fn mode_names_load_from_toml_and_keep_the_api_key() {
+        for (name, expected) in MODE_NAMES {
+            let config: Config = toml::from_str(&format!(
+                "provider = \"openrouter\"\napi_key = \"k\"\nmodel = \"m\"\nconfirmation_mode = \"{name}\"\n"
+            ))
+            .unwrap();
+            assert_eq!(config.confirmation_mode, *expected, "{name}");
+            assert_eq!(config.api_key, "k");
+        }
+        let config: Config =
+            toml::from_str("provider = \"openrouter\"\napi_key = \"k\"\nmodel = \"m\"\n").unwrap();
+        assert_eq!(config.confirmation_mode, ConfirmationMode::Manual);
+    }
+
+    #[test]
+    fn mode_names_load_from_the_environment_and_keep_the_api_key() {
+        let load = |value: &str, saved: ConfirmationMode| {
+            let mut config = Config {
+                api_key: "k".into(),
+                confirmation_mode: saved,
+                ..Config::default()
+            };
+            config.apply_vars(|key| match key {
+                "CODEY_CONFIRMATION_MODE" => Ok(value.to_string()),
+                _ => Err(std::env::VarError::NotPresent),
+            });
+            assert_eq!(config.api_key, "k");
+            config.confirmation_mode
+        };
+        for (name, expected) in MODE_NAMES {
+            assert_eq!(load(name, ConfirmationMode::AutoAll), *expected, "{name}");
+        }
+        assert_eq!(
+            load("", ConfirmationMode::AutoSafe),
+            ConfirmationMode::AutoSafe
+        );
+    }
+
+    #[test]
+    fn saved_mode_names_load_back() {
+        for mode in [
+            ConfirmationMode::Manual,
+            ConfirmationMode::AutoSafe,
+            ConfirmationMode::AutoAll,
+        ] {
+            let config = Config {
+                confirmation_mode: mode,
+                ..Config::default()
+            };
+            let text = toml::to_string_pretty(&config).unwrap();
+            let loaded: Config = toml::from_str(&text).unwrap();
+            assert_eq!(loaded.confirmation_mode, mode);
+        }
     }
 }

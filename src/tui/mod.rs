@@ -2,6 +2,7 @@ pub mod commands;
 pub mod input;
 pub mod ui;
 
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
@@ -19,7 +20,7 @@ use crossterm::{
 
 use crate::agent::skills::{self, Skill};
 use crate::agent::subagent;
-use crate::agent::{self, AgentEvent, Session};
+use crate::agent::{self, AgentEvent, ApprovalReply, Session};
 use crate::config::{Config, ConfirmationMode};
 use crate::mcp;
 use crate::provider::Provider;
@@ -41,7 +42,9 @@ pub enum Entry {
 
 pub struct PermissionPrompt {
     pub description: String,
-    pub responder: tokio::sync::oneshot::Sender<bool>,
+    pub responder: tokio::sync::oneshot::Sender<ApprovalReply>,
+    /// First visible line of the description. Drawing clamps it to the text.
+    pub scroll: Cell<usize>,
 }
 
 pub struct App {
@@ -292,6 +295,7 @@ fn handle_event(app: &mut App, event: AgentEvent) {
             app.permission = Some(PermissionPrompt {
                 description,
                 responder,
+                scroll: Cell::new(0),
             });
             app.status = "awaiting permission…".into();
         }

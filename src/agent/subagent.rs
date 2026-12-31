@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 
+use crate::agent::approval::AllowRules;
 use crate::agent::{prompt, run_agent, EventSink, Session, DELEGATE_TOOL};
 use crate::config::ConfirmationMode;
 use crate::provider::Provider;
@@ -74,6 +75,7 @@ pub async fn run_subagent(
     headless: bool,
     _workspace: &Path,
     active: Arc<AtomicUsize>,
+    allow_rules: AllowRules,
 ) -> Result<String, String> {
     let _ = active.fetch_add(1, Ordering::SeqCst);
     let counter = active.clone();
@@ -82,6 +84,7 @@ pub async fn run_subagent(
     let allowed: Vec<String> = def.allowed_tools.iter().map(|s| s.to_string()).collect();
 
     let mut session = Session::new();
+    session.set_allow_rules(allow_rules);
     session.add_user_message(task);
 
     let tool_defs = crate::tools::builtin_registry()

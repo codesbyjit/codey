@@ -1,20 +1,27 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+use crate::agent::ApprovalReply;
 use crate::tui::{cancel_run, App};
 
 pub fn handle_key(app: &mut App, key: KeyEvent) -> bool {
     if let Some(prompt) = app.permission.take() {
-        match key.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                let _ = prompt.responder.send(true);
-                app.status = "running…".into();
-            }
-            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                let _ = prompt.responder.send(false);
-                app.status = "ready".into();
-            }
-            _ => app.permission = Some(prompt),
+        if let Some(reply) = permission_reply(key) {
+            let _ = prompt.responder.send(reply);
+            app.status = match reply {
+                ApprovalReply::Deny => "ready".into(),
+                _ => "running…".into(),
+            };
+            return false;
         }
+        let scroll = prompt.scroll.get();
+        match key.code {
+            KeyCode::Up => prompt.scroll.set(scroll.saturating_sub(1)),
+            KeyCode::Down => prompt.scroll.set(scroll.saturating_add(1)),
+            KeyCode::PageUp => prompt.scroll.set(scroll.saturating_sub(5)),
+            KeyCode::PageDown => prompt.scroll.set(scroll.saturating_add(5)),
+            _ => {}
+        }
+        app.permission = Some(prompt);
         return false;
     }
 
@@ -113,6 +120,22 @@ pub fn handle_key(app: &mut App, key: KeyEvent) -> bool {
     }
 }
 
+/// The answer a key gives to a permission prompt, if it gives one.
+fn permission_reply(key: KeyEvent) -> Option<ApprovalReply> {
+    if key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+    {
+        return None;
+    }
+    match key.code {
+        KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => Some(ApprovalReply::AllowOnce),
+        KeyCode::Char('a') | KeyCode::Char('A') => Some(ApprovalReply::AllowForSession),
+        KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => Some(ApprovalReply::Deny),
+        _ => None,
+    }
+}
+
 fn insert_char(app: &mut App, character: char) {
     app.input.insert(app.cursor, character);
     app.cursor += character.len_utf8();
@@ -192,5 +215,26 @@ fn history_next(app: &mut App) {
             app.input = app.history[i + 1].clone();
             app.cursor = app.input.len();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permission_keys() {
+        let reply = |code| permission_reply(KeyEvent::new(code, KeyModifiers::NONE));
+        assert_eq!(reply(KeyCode::Char('y')), Some(ApprovalReply::AllowOnce));
+        assert_eq!(reply(KeyCode::Enter), Some(ApprovalReply::AllowOnce));
+        assert_eq!(
+            reply(KeyCode::Char('a')),
+            Some(ApprovalReply::AllowForSession)
+        );
+        assert_eq!(reply(KeyCode::Char('n')), Some(ApprovalReply::Deny));
+        assert_eq!(reply(KeyCode::Esc), Some(ApprovalReply::Deny));
+        assert_eq!(reply(KeyCode::Char('x')), None);
+        let ctrl_a = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL);
+        assert_eq!(permission_reply(ctrl_a), None);
     }
 }

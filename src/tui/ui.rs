@@ -1,10 +1,11 @@
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
+use unicode_width::UnicodeWidthChar;
 
-use crate::tui::{App, Entry};
+use crate::tui::{App, Entry, PermissionPrompt};
 
 pub fn draw(frame: &mut Frame, app: &App) {
     let chunks = Layout::default()
@@ -24,8 +25,8 @@ pub fn draw(frame: &mut Frame, app: &App) {
         draw_help(frame);
     }
 
-    if app.permission.is_some() {
-        draw_permission(frame, app);
+    if let Some(prompt) = &app.permission {
+        draw_permission(frame, prompt);
     }
 }
 
@@ -221,7 +222,7 @@ KEYS
   Ctrl-C      cancel run / quit
   Ctrl-L      clear input
   PageUp/Dn   scroll
-  y / n       answer permission prompts
+  y / a / n   permission: once / this session / deny
 
 Press /help or Esc to close.";
     let p = Paragraph::new(text)
@@ -230,19 +231,87 @@ Press /help or Esc to close.";
     frame.render_widget(p, area);
 }
 
-fn draw_permission(frame: &mut Frame, app: &App) {
-    let area = centered_rect(50, 20, frame.area());
+const PERMISSION_KEYS: [&str; 3] = ["y = allow once", "a = allow for this session", "n = deny"];
+
+/// Draws the prompt with the answer keys pinned to the bottom. A description too
+/// long for the screen scrolls above them.
+fn draw_permission(frame: &mut Frame, prompt: &PermissionPrompt) {
+    let screen = frame.area();
+    let width = (screen.width / 5 * 4).max(60).min(screen.width);
+    let inner_width = width.saturating_sub(2) as usize;
+
+    let one_line = PERMISSION_KEYS.join("   ");
+    let keys = if one_line.len() <= inner_width {
+        vec![one_line]
+    } else {
+        PERMISSION_KEYS.map(String::from).to_vec()
+    };
+    let body = wrap_hard(&prompt.description, inner_width);
+
+    // Two borders and a blank line above the keys.
+    let height = (body.len() + keys.len() + 3).min(screen.height as usize) as u16;
+    let area = Rect {
+        x: screen.x + (screen.width - width) / 2,
+        y: screen.y + (screen.height - height) / 2,
+        width,
+        height,
+    };
+    let body_rows = (height as usize).saturating_sub(keys.len() + 3);
+    let scroll = prompt
+        .scroll
+        .get()
+        .min(body.len().saturating_sub(body_rows));
+    prompt.scroll.set(scroll);
+
+    let mut block = Block::default().title(" Confirm ").borders(Borders::ALL);
+    if body_rows < body.len() {
+        block = block.title_bottom(format!(
+            " lines {}-{} of {}, Up/Down to scroll ",
+            scroll + 1,
+            scroll + body_rows,
+            body.len()
+        ));
+    }
+    let inner = block.inner(area);
+    let [body_area, _, keys_area] = Layout::vertical([
+        Constraint::Length(body_rows as u16),
+        Constraint::Fill(1),
+        Constraint::Length(keys.len() as u16),
+    ])
+    .areas(inner);
+
+    let visible: Vec<Line> = body
+        .into_iter()
+        .skip(scroll)
+        .take(body_rows)
+        .map(Line::from)
+        .collect();
+    let keys: Vec<Line> = keys.into_iter().map(|k| Line::from(k).bold()).collect();
     frame.render_widget(Clear, area);
-    let description = app
-        .permission
-        .as_ref()
-        .map(|p| p.description.clone())
-        .unwrap_or_default();
-    let text = format!("{description}\n\nAllow this action?\n\n  y = allow   n = deny");
-    let p = Paragraph::new(text)
-        .block(Block::default().title(" Confirm ").borders(Borders::ALL))
-        .wrap(Wrap { trim: false });
-    frame.render_widget(p, area);
+    frame.render_widget(block, area);
+    frame.render_widget(Paragraph::new(visible), body_area);
+    frame.render_widget(Paragraph::new(keys), keys_area);
+}
+
+/// Splits text into lines of at most `width` columns without dropping any
+/// characters, unlike word wrapping.
+fn wrap_hard(text: &str, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    for line in text.split('\n') {
+        let mut current = String::new();
+        let mut used = 0;
+        for c in line.chars() {
+            let columns = c.width().unwrap_or(0);
+            if used + columns > width && !current.is_empty() {
+                lines.push(std::mem::take(&mut current));
+                used = 0;
+            }
+            current.push(c);
+            used += columns;
+        }
+        lines.push(current);
+    }
+    lines
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
@@ -255,5 +324,64 @@ fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
         y,
         width: popup_w,
         height: popup_h,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+    use std::cell::Cell;
+
+    fn draw_prompt(width: u16, height: u16, prompt: &PermissionPrompt) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| draw_permission(frame, prompt))
+            .unwrap();
+        terminal.backend().to_string()
+    }
+
+    fn prompt(description: &str) -> PermissionPrompt {
+        PermissionPrompt {
+            description: description.into(),
+            responder: tokio::sync::oneshot::channel().0,
+            scroll: Cell::new(0),
+        }
+    }
+
+    #[test]
+    fn permission_keys_stay_visible_with_a_long_command() {
+        let prompt = prompt(&format!("START {} END", "word ".repeat(2000)));
+        for (width, height) in [(80, 24), (200, 50), (40, 12), (30, 8)] {
+            let screen = draw_prompt(width, height, &prompt);
+            for text in ["START", "y = allow once", "a = allow for", "n = deny"] {
+                assert!(
+                    screen.contains(text),
+                    "{text} at {width}x{height}\n{screen}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_command_can_be_scrolled_to_its_end() {
+        let prompt = prompt(&format!("START {} END", "word ".repeat(2000)));
+        assert!(!draw_prompt(80, 24, &prompt).contains("END"));
+        prompt.scroll.set(usize::MAX);
+        let screen = draw_prompt(80, 24, &prompt);
+        assert!(screen.contains("END"), "{screen}");
+        assert!(screen.contains("n = deny"));
+        // Clamped, so scrolling back up responds at once.
+        assert!(prompt.scroll.get() < 1000);
+    }
+
+    #[test]
+    fn a_short_prompt_is_shown_whole() {
+        let screen = draw_prompt(80, 24, &prompt("Run it?\nWhy: shell\n\ncargo test"));
+        for text in ["Run it?", "Why: shell", "cargo test", "n = deny"] {
+            assert!(screen.contains(text), "{text}\n{screen}");
+        }
+        assert!(!screen.contains("scroll"));
     }
 }
