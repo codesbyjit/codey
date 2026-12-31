@@ -30,7 +30,7 @@ src/
     side_query.rs      `/btw`: one model call without tools, outside any session.
     session.rs         Session (JSON persistence) and SessionManager.
     prompt.rs          build_system_prompt + base_persona (the Claude-like system prompt).
-    skills.rs          discover_skills, select_for_task (selective loading).
+    skills.rs          Skill discovery, `/name text`, and loading for a request (for_input).
     instructions.rs    AGENTS.md upward discovery.
     subagent.rs        builtin subagents + delegate_subagent tool + run_subagent.
   storage/mod.rs       sessions_dir, save/load/list/delete as JSON.
@@ -112,7 +112,9 @@ user ─▶ context ─▶ model ─▶ decision
 - **Add a slash command**: add an arm in `tui/commands.rs::handle_command`. It is
   refused during a run unless it is also in `ALLOWED_WHILE_BUSY`.
 - **Add a skill**: drop a `SKILL.md` (with optional YAML frontmatter) under
-  `.codey/skills/<name>/` or `~/.config/codey/skills/<name>/`.
+  `.codey/skills/<name>/` or `~/.config/codey/skills/<name>/`. `/<name> text` runs it.
+  Unless it says `invoke-only: true`, words from its description load it too. The
+  built-in `/review` and `/test-fix` are compiled in from `.codey/skills/`.
 - **Add a subagent**: add a `SubagentDef` in `agent/subagent.rs::builtin_subagents`.
 
 ## Invariants

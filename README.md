@@ -20,6 +20,8 @@ talks to an OpenRouter-compatible model.
 - **Undo** — `/undo` reverts the file changes of the last turn, and `/diff` shows them.
 - **Skills & AGENTS.md** — repository instructions and skills are discovered
   automatically and injected into the system prompt.
+- **Review and test-fix** — `/review` looks for problems in your changes, and `/test-fix`
+  runs the project's checks and fixes what fails.
 - **Subagents** — delegate exploration/review/testing to specialized subagents.
 - **Provider abstraction** — OpenRouter by default; swap in other
   OpenAI-compatible or Anthropic providers via a single trait.
@@ -57,6 +59,8 @@ export CODEY_MODEL=openrouter/free
 codey                 # launch the interactive TUI
 codey "refactor main.rs"   # run a single task and exit
 codey setup          # configure providers and keys
+codey /test-fix      # run the checks and fix what fails
+codey "/review src"  # review files, a commit or a range
 codey /diff          # show what the last turn changed in this directory
 codey /undo          # revert it
 codey --help         # show help
@@ -78,9 +82,40 @@ codey --version      # show version
 
 `/help` `/btw <question>` `/cancel` `/new` `/sessions` `/session <n>` `/prev` `/next` `/model [name]`
 `/context` `/compact` `/clear` `/undo [force]` `/diff` `/skills` `/agents` `/tools` `/mcp` `/quit`
+`/review [fix] [target]` `/test-fix [command or target]` `/<skill> [text]`
 
 While Codey works or compacts, commands that change or switch the session, and `/undo`
 and `/diff`, are refused. Other text waits in the input line until you press Enter after the run.
+
+### Skills
+
+A skill is a set of instructions for the model. `/<name> text` starts a run with that
+skill, in the TUI and as `codey "/<name> text"`. `/skills` lists them. Two are built in:
+
+- `/review` reviews the uncommitted changes, or the files, directory, commit or range you
+  name, and reports problems by severity. It is told to change nothing, unless you write
+  `/review fix`: then it also fixes what it found.
+- `/test-fix` runs the check command you name, or the project's usual one, fixes the cause
+  of the failures, and runs it again, up to 3 times. It is told never to weaken a test.
+
+These limits are instructions, and a model can ignore them; `/undo` reverts the edits. Only
+the limit of 16 steps for each run is enforced.
+
+To add a skill, write `.codey/skills/<name>/SKILL.md` in the project, or
+`~/.config/codey/skills/<name>/SKILL.md` for all projects:
+
+```markdown
+---
+name: deploy
+description: Ship a release
+invoke-only: true
+---
+What the model should do, step by step.
+```
+
+Without `invoke-only: true`, a skill is also loaded when its name or a longer word of its
+description occurs in your request. Of skills with the same name, the project's wins, then
+yours, then the built-in one. Commands win over skills.
 
 ### Side questions
 
@@ -163,8 +198,9 @@ workspace, that tool on that exact outside path, or that external tool. It is
 forgotten when Codey exits.
 
 **Headless mode (`codey "your task"`) never asks, whatever the mode**, because nobody
-is there to answer. It can edit files and run any command unprompted. Of the slash
-commands only `/undo` and `/diff` work there; the others are refused, not run as a task.
+is there to answer. It can edit files and run any command unprompted, also in `/review` and
+`/test-fix`. Of the slash commands only `/undo`, `/diff` and skills work there; the others
+are refused, not run as a task.
 
 ## Development
 

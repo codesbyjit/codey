@@ -11,7 +11,8 @@ AGENTS.md, imported above, covers the module layout, the agent loop, and how to 
 ```sh
 cargo clippy --all-targets      # currently zero warnings
 cargo fmt --check               # currently clean, default rustfmt settings
-cargo test --lib                # every test is a unit test in the lib crate; needs `git`, but no network or API key
+cargo test                      # needs `git`, but no network or API key
+cargo test --lib                # all but the one test in main.rs
 cargo test --lib tools::        # one module
 cargo test --lib provider::tests::parses_invoke_xml -- --exact    # one test
 cargo run                       # TUI
@@ -30,7 +31,9 @@ To run the whole loop without a real model, set `CODEY_API_KEY` to any value and
 2. The `try_*` chain in `parse_decision` decodes it. Order matters: JSON is tried before XML. Besides the formats AGENTS.md lists, it accepts `<invoke>`, `<tool_use>`, and `<|tool_call_start|>name(arg='x')<|tool_call_end|>`.
 3. `StreamingAnswerExtractor::current_answer` lists the markers that keep tool-call markup out of the live answer.
 
-**The system prompt is assembled in two places.** `run_headless` (`main.rs`) and `submit_input` (`tui/mod.rs`) each combine the tool definitions, `delegate_definition()`, AGENTS.md, and skills, so change both. Subagents get a shorter prompt from `run_subagent`, with tool names but no argument schemas, AGENTS.md, or skills.
+**The system prompt is assembled in two places.** `run_headless` (`main.rs`) and `submit_input` (`tui/mod.rs`) each combine the tool definitions, `delegate_definition()`, AGENTS.md, and skills in a `prepare_run` of its own, so change both. Subagents get a shorter prompt from `run_subagent`, with tool names but no argument schemas, AGENTS.md, or skills.
+
+**An invoked skill lives for one run.** `/name text` puts the skill's text in that run's system prompt only, so `skills::for_input` adds the skill's description to the user's message, which is what the session and compaction keep. Commands win over skills with the same name; `is_command` (`tui/commands.rs`) decides. The retry limits in `/review` and `/test-fix` are only instructions to the model. The one enforced limit is `MAX_ITERATIONS`, which both files state as a number, and a run that reaches it ends in an error without a final answer.
 
 **Tools differ by mode.** Only the TUI calls `register_mcp_tools`. Headless runs and subagents use `builtin_registry()` alone.
 
@@ -59,5 +62,5 @@ Checked by running the binary at commit b1cad86. Delete an entry when you fix it
 
 ## Repository notes
 
-- Keep AGENTS.md under 8,000 bytes (about 7,400 now). Codey puts it in its own system prompt and cuts it at that size with `String::truncate`, which panics if the cut lands inside a multi-byte character such as `→`. AGENTS.md files in parent directories count toward the same limit.
+- Keep AGENTS.md under 8,000 bytes (about 7,600 now). Codey puts it in its own system prompt and cuts it at that size with `String::truncate`, which panics if the cut lands inside a multi-byte character such as `→`. AGENTS.md files in parent directories count toward the same limit.
 - `docs/` is gitignored, although one design spec in it is tracked, so new files there won't show up in `git status`.

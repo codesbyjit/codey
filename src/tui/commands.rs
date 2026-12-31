@@ -2,7 +2,7 @@ use std::path::Path;
 
 use tokio::sync::oneshot;
 
-use crate::agent::{checkpoint, subagent, AgentEvent};
+use crate::agent::{checkpoint, skills, subagent, AgentEvent};
 use crate::mcp;
 use crate::tui::App;
 
@@ -195,10 +195,19 @@ pub fn handle_command(app: &mut App, raw: &str) -> bool {
             if app.skills.is_empty() {
                 app.push_system("No skills discovered.".to_string());
             } else {
-                let mut out = String::from("Available skills:\n");
+                let mut out = String::from("Skills:\n");
                 for skill in &app.skills {
-                    out.push_str(&format!("  • {} — {}\n", skill.name, skill.description));
+                    let command = format!("/{}", skill.name);
+                    let runs =
+                        !is_command(&command) && skills::invoked(&app.skills, &command).is_some();
+                    let name = if runs { &command } else { &skill.name };
+                    let loads = if skill.invoke_only { "" } else { " [auto]" };
+                    out.push_str(&format!("  • {name}{loads} — {}\n", skill.description));
                 }
+                out.push_str(
+                    "\nType /name, and any text after it, to run a skill. Those marked [auto] \
+                     are also loaded when a request fits their description.",
+                );
                 app.push_system(out);
             }
         }
@@ -348,6 +357,12 @@ pub fn command_names() -> &'static [&'static str] {
     ]
 }
 
+/// Whether the first word is a command, which then wins over a skill of that name.
+pub fn is_command(input: &str) -> bool {
+    let first = input.split_whitespace().next();
+    first.is_some_and(|word| command_names().contains(&word))
+}
+
 /// What `codey "text"` is to do with its text.
 #[derive(Debug, PartialEq)]
 pub enum HeadlessInput<'a> {
@@ -363,7 +378,7 @@ impl<'a> HeadlessInput<'a> {
         let words: Vec<&str> = text.split_whitespace().collect();
         match words.first() {
             Some(&"/undo" | &"/diff") => Self::History(words),
-            Some(command) if command_names().contains(command) => Self::Refused(format!(
+            Some(command) if is_command(command) => Self::Refused(format!(
                 "{command} works only in the TUI. Start it with `codey`. \
                  `codey --help` shows what works here."
             )),
@@ -448,6 +463,29 @@ mod tests {
     }
 
     #[test]
+    fn skills_are_listed_as_they_can_be_run() {
+        let mut app = testing::app();
+        app.skills = skills::builtins();
+        for name in ["diff", "two words"] {
+            let mut skill = app.skills[0].clone();
+            (skill.name, skill.invoke_only) = (name.into(), false);
+            app.skills.push(skill);
+        }
+        handle_command(&mut app, "/skills");
+        let Some(Entry::System(list)) = app.entries.last() else {
+            panic!("no list");
+        };
+        for text in [
+            "• /review —",
+            "• /test-fix —",
+            "• diff [auto] —",
+            "• two words [auto] —",
+        ] {
+            assert!(list.contains(text), "{text}\n{list}");
+        }
+    }
+
+    #[test]
     fn headless_runs_only_what_is_not_a_command() {
         for name in command_names() {
             for text in [name.to_string(), format!(" {name}\nand more")] {
@@ -468,6 +506,8 @@ mod tests {
             "/help.txt",
             "explain /compact",
             "/unknown",
+            "/review src",
+            "/test-fix",
             "/",
             "",
         ] {

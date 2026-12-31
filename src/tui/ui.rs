@@ -238,14 +238,14 @@ CODEY COMMANDS
   /sessions        list sessions
   /session <n>     switch session
   /prev /next      switch session
-  /model           show model
-  /model <name>    change model
+  /model [name]    show or change model
   /context         context usage
   /compact         shorten the context
   /clear           clear session
-  /undo [force]    revert the last turn's file changes
+  /undo [force]    undo the last turn's edits
   /diff            show the last turn's diff
-  /skills          discovered skills
+  /skills          list; /<name> runs a skill
+  /review /test-fix  the built-in skills
   /agents          subagents
   /tools           available tools
   /mcp             MCP configuration

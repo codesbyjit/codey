@@ -5,10 +5,12 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 
 use codey::{
-    agent::{checkpoint, instructions, skills, subagent, AgentEvent, Limits, Session},
+    agent::prompt::build_system_prompt,
+    agent::skills::{self, Skill},
+    agent::{checkpoint, instructions, subagent, AgentEvent, Limits, Session},
     config::ConfirmationMode,
     provider::create_provider,
-    tools::builtin_registry,
+    tools::{builtin_registry, ToolRegistry},
     tui::commands::HeadlessInput,
 };
 
@@ -78,6 +80,22 @@ fn history(words: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// The system prompt, and the user's message for the session.
+fn prepare_run(
+    registry: &ToolRegistry,
+    instructions: &str,
+    skills: &[Skill],
+    input: &str,
+) -> (String, String) {
+    let mut tool_defs = registry.definitions();
+    tool_defs.push(subagent::delegate_definition());
+    let summaries = skills::summaries(skills);
+    let used = skills::for_input(skills, input);
+    let mut prompt = build_system_prompt(&tool_defs, instructions, &summaries);
+    prompt.push_str(&used.instructions);
+    (prompt, used.message)
+}
+
 async fn run_headless(prompt: &str) -> Result<(), Box<dyn std::error::Error>> {
     let config = codey::config::Config::load()?;
     let provider = create_provider(&config)?;
@@ -86,23 +104,10 @@ async fn run_headless(prompt: &str) -> Result<(), Box<dyn std::error::Error>> {
     let workspace = config.workspace_path();
     let instructions = instructions::discover_instructions(&workspace);
     let discovered = skills::discover_skills(&workspace);
-    let summaries = skills::summaries(&discovered);
-    let selected = skills::select_for_task(&discovered, prompt);
-
-    let mut tool_defs = registry.definitions();
-    tool_defs.push(subagent::delegate_definition());
-
-    let mut system_prompt =
-        codey::agent::prompt::build_system_prompt(&tool_defs, &instructions, &summaries);
-    for skill in &selected {
-        system_prompt.push_str(&format!(
-            "\n\nSKILL: {}\n{}",
-            skill.name, skill.instructions
-        ));
-    }
+    let (system_prompt, message) = prepare_run(&registry, &instructions, &discovered, prompt);
 
     let mut session = Session::with_limits(Limits::from(&config));
-    session.add_user_message(prompt);
+    session.add_user_message(message);
 
     let (tx, mut rx) = mpsc::unbounded_channel::<AgentEvent>();
 
@@ -262,7 +267,35 @@ fn print_help() {
     println!("  codey \"your task\"    Run a single task and exit");
     println!("  codey /undo [force] Revert the file changes of the last turn here");
     println!("  codey /diff         Show the file changes of the last turn here");
+    println!("  codey /review       Review the uncommitted changes, or what you name after it");
+    println!("  codey /test-fix     Run the checks, or the command you name, and fix what fails");
+    println!("  codey \"/name text\"  Run any other skill");
     println!("  codey setup         Configure providers and API keys");
     println!("  codey --help        Show this help");
     println!("  codey --version     Show version");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_invoked_skill_is_in_the_system_prompt_once() {
+        let skills = skills::builtins();
+        let prepare = |input: &str| prepare_run(&builtin_registry(), "Rules.", &skills, input);
+        for skill in &skills {
+            let input = format!("/{} src/tools", skill.name);
+            assert_eq!(HeadlessInput::parse(&input), HeadlessInput::Task);
+            let (prompt, message) = prepare(&input);
+            assert_eq!(prompt.matches(&skill.instructions).count(), 1);
+            assert_eq!(prompt.matches("SKILL: ").count(), 1);
+            assert!(prompt.contains("Rules.") && prompt.contains("read_file"));
+            assert!(message.starts_with(&input) && message.contains(&skill.description));
+        }
+        for input in ["review my changes and fix the tests", "/unknown skill"] {
+            let (prompt, message) = prepare(input);
+            assert!(!prompt.contains("SKILL: "));
+            assert_eq!(message, input);
+        }
+    }
 }

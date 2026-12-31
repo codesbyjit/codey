@@ -565,13 +565,28 @@ fn note_undo(session: &mut Session, label: &str) {
     }
 }
 
+/// The session with the user's message, and the system prompt.
+fn prepare_run(app: &App, input: &str) -> (Session, String) {
+    let mut tool_defs = app.registry.definitions();
+    tool_defs.push(subagent::delegate_definition());
+    let summaries = skills::summaries(&app.skills);
+    let used = skills::for_input(&app.skills, input);
+    let mut prompt = agent::prompt::build_system_prompt(&tool_defs, &app.instructions, &summaries);
+    prompt.push_str(&used.instructions);
+
+    let mut session = app.sessions.current().clone();
+    session.add_user_message(used.message);
+    (session, prompt)
+}
+
 async fn submit_input(app: &mut App, raw: &str) {
     let input = raw.trim();
     if input.is_empty() {
         return;
     }
 
-    if input.starts_with('/') {
+    let is_skill = !commands::is_command(input) && skills::invoked(&app.skills, input).is_some();
+    if input.starts_with('/') && !is_skill {
         if commands::handle_command(app, input) {
             app.input.clear();
             app.cursor = 0;
@@ -609,20 +624,7 @@ async fn submit_input(app: &mut App, raw: &str) {
     app.input.clear();
     app.cursor = 0;
 
-    let mut tool_defs = app.registry.definitions();
-    tool_defs.push(subagent::delegate_definition());
-    let summaries = skills::summaries(&app.skills);
-    let selected = skills::select_for_task(&app.skills, input);
-    let mut prompt = agent::prompt::build_system_prompt(&tool_defs, &app.instructions, &summaries);
-    for skill in &selected {
-        prompt.push_str(&format!(
-            "\n\nSKILL: {}\n{}",
-            skill.name, skill.instructions
-        ));
-    }
-
-    let mut session = app.sessions.current().clone();
-    session.add_user_message(input.to_string());
+    let (mut session, prompt) = prepare_run(app, input);
     let label = input.to_string();
     let tx = app.event_tx.clone();
     let provider = app.provider.clone();
@@ -954,6 +956,81 @@ mod tests {
         }
         assert!(shown(&app)[0].contains("busy"));
         assert!(app.history.is_empty());
+    }
+
+    /// An app with the built-in skills. It must not run what it starts: the runs would
+    /// work on the current directory.
+    fn app_with_skills() -> App {
+        let mut app = app();
+        app.skills = skills::builtins();
+        app
+    }
+
+    #[test]
+    fn an_invoked_skill_is_in_the_system_prompt_once() {
+        let mut app = app_with_skills();
+        app.instructions = "Project rules.".into();
+        for name in ["review", "test-fix"] {
+            let text = |app: &App, input: &str| {
+                let (session, prompt) = prepare_run(app, input);
+                let message = session.context().messages().last().unwrap().content.clone();
+                (message, prompt)
+            };
+            let skill = app.skills.iter().find(|s| s.name == name).unwrap();
+            let (message, prompt) = text(&app, &format!("/{name} src/tools"));
+            assert_eq!(prompt.matches(&skill.instructions).count(), 1);
+            assert_eq!(prompt.matches("SKILL: ").count(), 1);
+            assert!(prompt.contains("Project rules."));
+            assert!(message.starts_with(&format!("/{name} src/tools\n")));
+            assert!(message.contains(&skill.description), "{message}");
+
+            let (message, prompt) = text(&app, "review my changes and fix the tests");
+            assert_eq!(message, "review my changes and fix the tests");
+            assert!(!prompt.contains("SKILL: ") && !prompt.contains(&skill.description));
+        }
+    }
+
+    #[tokio::test]
+    async fn invoking_a_skill_starts_a_run() {
+        let mut app = app_with_skills();
+        app.input = "/review src".into();
+        submit_input(&mut app, "/review src").await;
+        assert!(app.running && app.agent_task.is_some());
+        assert_eq!(app.input, "");
+        assert_eq!(app.history, ["/review src"]);
+        assert_eq!(app.run_start, Some(0));
+        assert_eq!(shown(&app), ["user:/review src"]);
+        cancel_run(&mut app);
+    }
+
+    #[tokio::test]
+    async fn a_skill_waits_while_codey_is_busy() {
+        for busy_with in ["a run", "/undo", "/compact"] {
+            let mut app = app_with_skills();
+            app.running = busy_with == "a run";
+            let (_tx, rx) = oneshot::channel();
+            app.history_rx = (busy_with == "/undo").then_some(rx);
+            if busy_with == "/compact" {
+                start_compaction(&mut app);
+            }
+            app.input = "/test-fix".into();
+            submit_input(&mut app, "/test-fix").await;
+            assert!(app.agent_task.is_none(), "{busy_with}");
+            assert_eq!(app.input, "/test-fix");
+            assert!(app.history.is_empty());
+            assert_eq!(shown(&app).len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn commands_win_over_skills_and_other_names_are_unknown() {
+        let mut app = app_with_skills();
+        app.skills[0].name = "tools".into();
+        submit_input(&mut app, "/tools").await;
+        submit_input(&mut app, "/review").await;
+        assert!(app.agent_task.is_none());
+        assert!(shown(&app)[0].contains("Available tools"));
+        assert!(shown(&app)[1].contains("Unknown command: /review"));
     }
 
     #[tokio::test]
