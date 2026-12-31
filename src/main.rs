@@ -5,7 +5,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 
 use codey::{
-    agent::{instructions, skills, subagent, AgentEvent, Session},
+    agent::{checkpoint, instructions, skills, subagent, AgentEvent, Session},
     config::ConfirmationMode,
     provider::create_provider,
     tools::builtin_registry,
@@ -28,6 +28,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("codey {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
+        Some("/undo") | Some("/diff") => return history(&args),
         Some(other) if other.starts_with('-') => {
             eprintln!("Unknown flag: {other}");
             print_help();
@@ -44,6 +45,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let prompt = args.join(" ");
     run_headless(&prompt).await?;
 
+    Ok(())
+}
+
+/// `codey /undo [force]` and `codey /diff`, on the current directory.
+fn history(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let workspace = std::env::current_dir()?;
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let result = match args[..] {
+        ["/undo"] => checkpoint::undo(&workspace, false).map(|undone| undone.message),
+        ["/undo", "force"] => checkpoint::undo(&workspace, true).map(|undone| undone.message),
+        ["/diff"] => checkpoint::diff(&workspace),
+        _ => Err("Usage: codey /undo [force], or codey /diff".into()),
+    };
+    match result {
+        // Not `println!`, which panics when a pager closes the pipe early.
+        Ok(message) => {
+            let _ = writeln!(io::stdout(), "{}", message.trim_end());
+        }
+        Err(message) => {
+            eprintln!("{message}");
+            std::process::exit(1);
+        }
+    }
     Ok(())
 }
 
@@ -110,11 +134,15 @@ async fn run_headless(prompt: &str) -> Result<(), Box<dyn std::error::Error>> {
                 AgentEvent::Status(s) => {
                     eprintln!("[{s}]");
                 }
+                AgentEvent::Notice(s) => {
+                    eprintln!("{s}");
+                }
                 _ => {}
             }
         }
     });
 
+    let turn = checkpoint::begin_turn(&session.workspace(), prompt, &tx).await;
     let result = codey::agent::run_agent(
         &mut session,
         &provider,
@@ -130,6 +158,7 @@ async fn run_headless(prompt: &str) -> Result<(), Box<dyn std::error::Error>> {
     )
     .await;
 
+    checkpoint::end_turn(turn, &tx).await;
     drop(tx);
     let _ = printer.await;
 
@@ -223,6 +252,8 @@ fn print_help() {
     println!("Usage:");
     println!("  codey               Launch the interactive TUI");
     println!("  codey \"your task\"    Run a single task and exit");
+    println!("  codey /undo [force] Revert the file changes of the last turn here");
+    println!("  codey /diff         Show the file changes of the last turn here");
     println!("  codey setup         Configure providers and API keys");
     println!("  codey --help        Show this help");
     println!("  codey --version     Show version");

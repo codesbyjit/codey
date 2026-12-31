@@ -1,4 +1,5 @@
 pub mod approval;
+pub mod checkpoint;
 pub mod context;
 pub mod instructions;
 pub mod loop_;
@@ -40,6 +41,9 @@ pub enum AgentEvent {
     },
 
     Error(String),
+
+    /// A message for the user that the model doesn't see.
+    Notice(String),
 
     Finished(String),
 

@@ -210,6 +210,8 @@ CODEY COMMANDS
   /model <name>    change model
   /context         context usage
   /clear           clear session
+  /undo [force]    revert the last turn's file changes
+  /diff            show the last turn's file changes
   /skills          discovered skills
   /agents          subagents
   /tools           available tools

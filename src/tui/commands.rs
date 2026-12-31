@@ -1,6 +1,14 @@
-use crate::agent::subagent;
+use std::path::Path;
+
+use tokio::sync::oneshot;
+
+use crate::agent::{checkpoint, subagent, AgentEvent};
 use crate::mcp;
 use crate::tui::App;
+
+// The message pane counts lines in a `u16` and formats all of them for every frame.
+const MAX_DIFF_LINES: usize = 1000;
+const MAX_DIFF_COLUMNS: usize = 500;
 
 pub fn handle_command(app: &mut App, raw: &str) {
     let mut parts = raw.split_whitespace();
@@ -114,6 +122,26 @@ pub fn handle_command(app: &mut App, raw: &str) {
             app.push_system("Context cleared.".to_string());
         }
 
+        "/undo" => match rest[..] {
+            [] | ["force"] => {
+                let force = !rest.is_empty();
+                run_history(app, "undoing…", move |workspace| {
+                    match checkpoint::undo(workspace, force) {
+                        Ok(undone) => (undone.message, Some(undone.label)),
+                        Err(message) => (message, None),
+                    }
+                });
+            }
+            _ => app.push_system("Usage: /undo [force]"),
+        },
+
+        "/diff" => run_history(app, "comparing…", |workspace| {
+            match checkpoint::diff(workspace) {
+                Ok(diff) => (cap_diff(&diff), None),
+                Err(message) => (message, None),
+            }
+        }),
+
         "/skills" => {
             if app.skills.is_empty() {
                 app.push_system("No skills discovered.".to_string());
@@ -178,6 +206,57 @@ pub fn handle_command(app: &mut App, raw: &str) {
     }
 }
 
+/// Runs `/undo` or `/diff` in the background. The job returns the text to show and
+/// the turn it undid, if it did.
+fn run_history(
+    app: &mut App,
+    status: &str,
+    job: impl FnOnce(&Path) -> (String, Option<String>) + Send + 'static,
+) {
+    if app.running {
+        app.push_system("Codey is busy. Cancel the run or wait for it to finish first.");
+        return;
+    }
+    if app.history_rx.is_some() {
+        app.push_system("Still working on the previous /undo or /diff.");
+        return;
+    }
+    let workspace = app.sessions.current().workspace();
+    let events = app.event_tx.clone();
+    let (tx, rx) = oneshot::channel();
+    app.history_rx = Some(rx);
+    app.status = status.into();
+    tokio::task::spawn_blocking(move || {
+        let (message, undone) = job(&workspace);
+        let _ = events.send(AgentEvent::Notice(message));
+        let _ = tx.send(undone);
+    });
+}
+
+/// Cuts a diff down to what the message pane can handle, and says so.
+fn cap_diff(diff: &str) -> String {
+    let total = diff.lines().count();
+    let mut cut = total > MAX_DIFF_LINES;
+    let mut out = String::new();
+    for line in diff.lines().take(MAX_DIFF_LINES) {
+        match line.char_indices().nth(MAX_DIFF_COLUMNS) {
+            Some((end, _)) => {
+                cut = true;
+                out.push_str(&line[..end]);
+                out.push('…');
+            }
+            None => out.push_str(line),
+        }
+        out.push('\n');
+    }
+    if cut {
+        out.push_str(&format!(
+            "[Cut to {MAX_DIFF_LINES} lines of {MAX_DIFF_COLUMNS} characters, of {total} lines. All: codey /diff]\n"
+        ));
+    }
+    out
+}
+
 trait TransportName {
     fn transport_name(&self) -> String;
 }
@@ -201,10 +280,30 @@ pub fn command_names() -> &'static [&'static str] {
         "/model",
         "/context",
         "/clear",
+        "/undo",
+        "/diff",
         "/skills",
         "/agents",
         "/tools",
         "/mcp",
         "/quit",
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_diffs_are_cut_and_say_so() {
+        assert_eq!(cap_diff("a\nb\n"), "a\nb\n");
+
+        let many = cap_diff(&"+x\n".repeat(70_000));
+        assert_eq!(many.lines().count(), MAX_DIFF_LINES + 1);
+        assert!(many.contains("of 70000 lines"));
+
+        let wide = cap_diff(&"é".repeat(MAX_DIFF_COLUMNS + 1));
+        assert!(wide.contains('…'));
+        assert!(wide.contains("codey /diff"));
+    }
 }

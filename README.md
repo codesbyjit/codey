@@ -14,6 +14,7 @@ talks to an OpenRouter-compatible model.
   commands, with a choice of when to ask for confirmation in the TUI.
 - **Sessions** — persistent conversation history you can switch between
   (`/new`, `/sessions`, `/session`, `/prev`, `/next`, `/clear`).
+- **Undo** — `/undo` reverts the file changes of the last turn, and `/diff` shows them.
 - **Skills & AGENTS.md** — repository instructions and skills are discovered
   automatically and injected into the system prompt.
 - **Subagents** — delegate exploration/review/testing to specialized subagents.
@@ -53,6 +54,8 @@ export CODEY_MODEL=openrouter/free
 codey                 # launch the interactive TUI
 codey "refactor main.rs"   # run a single task and exit
 codey setup          # configure providers and keys
+codey /diff          # show what the last turn changed in this directory
+codey /undo          # revert it
 codey --help         # show help
 codey --version      # show version
 ```
@@ -71,7 +74,25 @@ codey --version      # show version
 ### Slash commands
 
 `/help` `/new` `/sessions` `/session <n>` `/prev` `/next` `/model [name]`
-`/context` `/clear` `/skills` `/agents` `/tools` `/mcp` `/quit`
+`/context` `/clear` `/undo [force]` `/diff` `/skills` `/agents` `/tools` `/mcp` `/quit`
+
+### Undo
+
+A turn is one message from you and everything Codey does in response. Codey uses `git`
+to snapshot the workspace before and after each turn, in a separate repository at
+`.codey/history/`. It never writes to your own repository, and `git status` doesn't
+show the history. The last 50 turns are kept; delete the directory to drop them all.
+
+- Repeating `/undo` goes back one turn at a time, whichever session the turn was in.
+- If a file changed again after the turn, `/undo` refuses and names it. `/undo force`
+  reverts it anyway, and says which commit holds what it replaced.
+- Without `git`, and in your home directory or above it, turns run but can't be undone.
+
+`/undo` doesn't cover files outside the workspace, ignored files changed by shell
+commands (those changed by the file tools are covered), nested git repositories and
+submodules, empty directories, or permissions other than the exec bit on files that
+were deleted. It names what it left alone when it can tell. Only `.gitignore` files
+count as ignore rules, so files ignored in other ways are copied into the history.
 
 ## How it works
 

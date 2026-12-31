@@ -24,6 +24,7 @@ src/
     mod.rs             AgentEvent enum, run_agent re-export, MAX_ITERATIONS, DELEGATE_TOOL.
     approval.rs        Approval policy: decide() from mode, session allow rules, and tool call.
     loop_.rs           The agent loop: stream → decide → tool/subagent → repeat.
+    checkpoint.rs      Per-turn snapshots in a shadow git repo; undo() and diff().
     context.rs         Conversation + token estimation + budget/truncation.
     session.rs         Session (JSON persistence) and SessionManager.
     prompt.rs          build_system_prompt + base_persona (the Claude-like system prompt).
@@ -77,6 +78,10 @@ user ─▶ context ─▶ model ─▶ decision
   `auto-safe`, `auto-all`) and the session's allow rules. If it says ask, the loop
   sends a `PermissionRequest`; the TUI answers `y` (once), `a` (for this session),
   or `n`. Headless mode never asks, whatever the mode.
+- **Checkpoints**: the callers of `run_agent` wrap each turn in `begin_turn` /
+  `end_turn`, which snapshot the workspace into `.codey/history/git`. File tools call
+  `before_write` first, because snapshots skip ignored files. The user's own `.git`
+  is never written to.
 - **Subagents**: the `delegate_subagent` tool hands work to a specialized
   subagent (`run_subagent`) with depth/token limits.
 - **Context**: token budget is tracked; at >90% the context is compacted
@@ -93,7 +98,8 @@ user ─▶ context ─▶ model ─▶ decision
 ## How to extend
 
 - **Add a tool**: implement `tools::Tool` and register it in
-  `builtin_registry()` (tools/mod.rs). Unknown tool names already surface a
+  `builtin_registry()` (tools/mod.rs). If it writes files, call
+  `checkpoint::before_write` first. Unknown tool names already surface a
   model-readable error, so no loop changes are needed. Also add the name to
   `classify` in agent/approval.rs, or its calls are treated as network access.
 - **Add a provider**: implement `provider::Provider` and add a branch in

@@ -10,6 +10,7 @@ use std::sync::Arc;
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::sync::oneshot::{self, error::TryRecvError};
 use tokio::task::JoinHandle;
 
 use crossterm::{
@@ -19,8 +20,8 @@ use crossterm::{
 };
 
 use crate::agent::skills::{self, Skill};
-use crate::agent::subagent;
 use crate::agent::{self, AgentEvent, ApprovalReply, Session};
+use crate::agent::{checkpoint, subagent};
 use crate::config::{Config, ConfirmationMode};
 use crate::mcp;
 use crate::provider::Provider;
@@ -73,6 +74,8 @@ pub struct App {
     pub event_rx: UnboundedReceiver<AgentEvent>,
     pub result_rx: Option<UnboundedReceiver<Session>>,
     pub agent_task: Option<JoinHandle<()>>,
+    /// Set while `/undo` or `/diff` works. Yields the undone turn, if any.
+    pub history_rx: Option<oneshot::Receiver<Option<String>>>,
     pub permission: Option<PermissionPrompt>,
 
     pub active_subagents: Arc<AtomicUsize>,
@@ -114,6 +117,7 @@ impl App {
             event_rx,
             result_rx: None,
             agent_task: None,
+            history_rx: None,
             permission: None,
             active_subagents: Arc::new(AtomicUsize::new(0)),
             last_tool_index: None,
@@ -203,6 +207,18 @@ async fn app_loop(
             }
         }
 
+        if let Some(rx) = app.history_rx.as_mut() {
+            let result = rx.try_recv();
+            if result != Err(TryRecvError::Empty) {
+                app.history_rx = None;
+                app.status = "ready".into();
+            }
+            if let Ok(Some(label)) = result {
+                note_undo(app.sessions.current_mut(), &label);
+                let _ = app.sessions.current().save();
+            }
+        }
+
         if event::poll(std::time::Duration::from_millis(50))? {
             if let Event::Key(key) = event::read()? {
                 let submit = input::handle_key(app, key);
@@ -279,6 +295,10 @@ fn handle_event(app: &mut App, event: AgentEvent) {
             app.status = "error".into();
             app.scroll_to_bottom();
         }
+        AgentEvent::Notice(s) => {
+            // Tabs would not be drawn at all.
+            app.push_system(s.replace('\t', "    "));
+        }
         AgentEvent::Finished(_) => {
             app.status = "ready".into();
         }
@@ -302,6 +322,17 @@ fn handle_event(app: &mut App, event: AgentEvent) {
     }
 }
 
+/// Without this the model would believe that its edits are still in place.
+fn note_undo(session: &mut Session, label: &str) {
+    if !session.context().is_empty() {
+        session.add_user_message(format!(
+            "[Note from Codey, not a request: the user ran /undo, which reverted the file \
+             changes of the turn \"{label}\". Those edits are no longer in place. Read the \
+             files again before you rely on their content.]"
+        ));
+    }
+}
+
 async fn submit_input(app: &mut App, raw: &str) {
     let input = raw.trim();
     if input.is_empty() {
@@ -319,6 +350,11 @@ async fn submit_input(app: &mut App, raw: &str) {
         app.push_system("Codey is busy. Wait or press Ctrl-C to cancel.");
         app.input.clear();
         app.cursor = 0;
+        return;
+    }
+
+    if app.history_rx.is_some() {
+        app.push_system("Wait for /undo or /diff to finish, then press Enter again.");
         return;
     }
 
@@ -344,6 +380,7 @@ async fn submit_input(app: &mut App, raw: &str) {
 
     let mut session = app.sessions.current().clone();
     session.add_user_message(input.to_string());
+    let label = input.to_string();
     let tx = app.event_tx.clone();
     let provider = app.provider.clone();
     let registry = app.registry.clone();
@@ -354,6 +391,7 @@ async fn submit_input(app: &mut App, raw: &str) {
     app.result_rx = Some(res_rx);
 
     app.agent_task = Some(tokio::spawn(async move {
+        let turn = checkpoint::begin_turn(&session.workspace(), &label, &tx).await;
         let _ = agent::run_agent(
             &mut session,
             &provider,
@@ -367,6 +405,7 @@ async fn submit_input(app: &mut App, raw: &str) {
             None,
         )
         .await;
+        checkpoint::end_turn(turn, &tx).await;
         let _ = res_tx.send(session);
     }));
 
@@ -381,4 +420,23 @@ pub fn cancel_run(app: &mut App) {
     app.running = false;
     app.permission = None;
     app.status = "ready".into();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_model_is_told_about_an_undo() {
+        let mut session = Session::new();
+        note_undo(&mut session, "fix it");
+        assert!(session.context().is_empty(), "nothing to correct yet");
+
+        session.add_user_message("fix it");
+        session.add_assistant_message("Done.");
+        note_undo(&mut session, "fix it");
+        let last = session.context().messages().last().unwrap();
+        assert!(last.content.contains("reverted"), "{}", last.content);
+        assert!(last.content.contains("fix it"));
+    }
 }

@@ -2,6 +2,7 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use super::{resolve_path, schema, Tool, ToolContext};
+use crate::agent::checkpoint;
 use crate::provider::string_arg;
 
 const MAX_READ_BYTES: usize = 200_000;
@@ -135,6 +136,8 @@ impl Tool for WriteFileTool {
                 .map_err(|e| format!("Failed to create dir `{}`: {e}", parent.display()))?;
         }
 
+        checkpoint::before_write(&ctx.workspace, &target).await;
+
         let len = content.len();
         let previous = std::fs::read_to_string(&target).ok();
         let diff_note = previous
@@ -207,6 +210,7 @@ impl Tool for EditFileTool {
             original.replacen(&old_string, &new_string, 1)
         };
 
+        checkpoint::before_write(&ctx.workspace, &target).await;
         std::fs::write(&target, &updated)
             .map_err(|e| format!("Failed to write `{}`: {e}", target.display()))?;
 

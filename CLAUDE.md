@@ -11,14 +11,14 @@ AGENTS.md, imported above, covers the module layout, the agent loop, and how to 
 ```sh
 cargo clippy --all-targets      # currently zero warnings
 cargo fmt --check               # currently clean, default rustfmt settings
-cargo test --lib                # every test is a unit test in the lib crate; no network or API key needed
+cargo test --lib                # every test is a unit test in the lib crate; needs `git`, but no network or API key
 cargo test --lib tools::        # one module
 cargo test --lib provider::tests::parses_invoke_xml -- --exact    # one test
 cargo run                       # TUI
 cargo run -- "your task"        # headless, one task
 ```
 
-Both run modes need an API key from `codey setup`, a `.env` file, or `CODEY_API_KEY`.
+Both run modes need an API key from `codey setup`, a `.env` file, or `CODEY_API_KEY`. `cargo run -- /undo` and `cargo run -- /diff` don't.
 
 To run the whole loop without a real model, set `CODEY_API_KEY` to any value and point `CODEY_BASE_URL` at a local server that answers POSTs with `data: {"choices":[{"delta":{"content":"..."}}]}` lines. Set `XDG_CONFIG_HOME` and `XDG_DATA_HOME` to a temporary directory so the developer's real config and sessions aren't touched.
 
@@ -40,6 +40,8 @@ To run the whole loop without a real model, set `CODEY_API_KEY` to any value and
 
 **One policy decides when to ask permission.** `decide` (`agent/approval.rs`) takes the mode, the session's allow rules, and the call; `Tool::requires_confirmation` and `is_dangerous` (`tools/shell.rs`) no longer affect prompts. `manual` (the default) asks for every write, shell command, and network call, plus anything outside the workspace, reads included; `auto-safe` drops the prompt for writes inside the workspace; `auto-all` never asks. `classify` matches built-in tools by name and must read path arguments as the tools do; any other registered tool counts as network. Allow rules live in memory in a handle that a `Session`'s clones and subagents share. Headless mode never asks, so `cargo run -- "..."` from this directory can edit this repo or run any command unprompted. The policy only prompts: tools themselves aren't confined to the workspace.
 
+**Checkpoints sit outside the loop.** `submit_input` and `run_headless` both call `checkpoint::begin_turn` and `end_turn` around `run_agent`, on `Session::workspace()`. Cancelling aborts the task, so dropping the `Turn` takes the end snapshot on another thread; after a crash, the next turn, `/undo`, or `/diff` takes it. A snapshot can't see ignored files, so each turn records which paths it couldn't see at the start, and undo never deletes or overwrites one of those unless `before_write` saved its earlier state. All git calls go through `Store::run`, which shuts out the user's git configuration and `GIT_*` variables. Running Codey in this repo creates `.codey/history/` here.
+
 ## Where the code differs from the docs
 
 Checked by running the binary at commit b1cad86. Delete an entry when you fix it.
@@ -55,5 +57,5 @@ Checked by running the binary at commit b1cad86. Delete an entry when you fix it
 
 ## Repository notes
 
-- Keep AGENTS.md under 8,000 bytes (about 6,500 now). Codey puts it in its own system prompt and cuts it at that size with `String::truncate`, which panics if the cut lands inside a multi-byte character such as `→`. AGENTS.md files in parent directories count toward the same limit.
+- Keep AGENTS.md under 8,000 bytes (about 6,900 now). Codey puts it in its own system prompt and cuts it at that size with `String::truncate`, which panics if the cut lands inside a multi-byte character such as `→`. AGENTS.md files in parent directories count toward the same limit.
 - `docs/` is gitignored, although one design spec in it is tracked, so new files there won't show up in `git status`.
