@@ -5,8 +5,8 @@ use serde_json::{json, Value};
 use tokio_stream::StreamExt;
 
 use super::{
-    parse_decision, CompletionRequest, CompletionResult, DeltaSink, FinishDecision, Provider,
-    ProviderError, StreamDelta,
+    parse_decision, ChatMessage, CompletionRequest, CompletionResult, DeltaSink, FinishDecision,
+    Provider, ProviderError, StreamDelta,
 };
 
 const TITLE_HEADER: &str = "Codey";
@@ -29,9 +29,20 @@ impl OpenRouterProvider {
     }
 
     fn build_body(&self, req: &CompletionRequest) -> Value {
+        // Codey's calls are plain text, so a tool result has no `tool_call_id`, and some
+        // APIs reject the role "tool" without one. Its content says which tool it is from.
+        let messages: Vec<ChatMessage> = req
+            .messages
+            .iter()
+            .map(|message| match message.role.as_str() {
+                "tool" => ChatMessage::user(message.content.as_str()),
+                _ => message.clone(),
+            })
+            .collect();
+
         let mut body = json!({
             "model": req.model,
-            "messages": req.messages,
+            "messages": messages,
             "temperature": req.temperature,
         });
         if let Some(max_tokens) = req.max_tokens {
@@ -163,4 +174,47 @@ impl Provider for OpenRouterProvider {
 #[allow(dead_code)]
 pub(crate) fn decision(text: &str) -> FinishDecision {
     parse_decision(text).unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_results_are_sent_as_user_messages() {
+        let provider = OpenRouterProvider::new(
+            "openrouter".into(),
+            "key".into(),
+            "http://localhost".into(),
+            "m".into(),
+        );
+        let result = "Tool `read_file` {\"path\":\"a.rs\"} result:\nfn main() {}";
+        let req = CompletionRequest {
+            model: "m".into(),
+            messages: vec![
+                ChatMessage::system("rules"),
+                ChatMessage::user("read a.rs"),
+                ChatMessage::tool("read_file", result),
+                ChatMessage::assistant("done"),
+            ],
+            tools: Vec::new(),
+            temperature: 0.2,
+            max_tokens: None,
+        };
+
+        let body = provider.build_body(&req);
+
+        assert_eq!(
+            body["messages"],
+            json!([
+                {"role": "system", "content": "rules"},
+                {"role": "user", "content": "read a.rs"},
+                {"role": "user", "content": result},
+                {"role": "assistant", "content": "done"},
+            ])
+        );
+        // The session's own messages keep their role.
+        assert_eq!(req.messages[2].role, "tool");
+        assert_eq!(req.messages[2].name.as_deref(), Some("read_file"));
+    }
 }
