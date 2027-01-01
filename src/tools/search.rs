@@ -48,6 +48,8 @@ impl Tool for SearchFilesTool {
         for entry in WalkDir::new(&target)
             .follow_links(false)
             .into_iter()
+            // Copies of the workspace's files, kept for /undo.
+            .filter_entry(|e| !e.path().ends_with(".codey/history"))
             .filter_map(|e| e.ok())
         {
             if !entry.file_type().is_file() {
@@ -136,4 +138,24 @@ fn matches_glob(path: &str, glob: &str) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn skips_the_checkpoint_history() {
+        let dir = std::env::temp_dir().join(format!("codey-search-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join(".codey/history/turns")).unwrap();
+        std::fs::write(dir.join(".codey/history/turns/1.json"), "needle").unwrap();
+        std::fs::write(dir.join(".codey/notes"), "needle").unwrap();
+
+        let ctx = ToolContext::new(&dir);
+        let args = json!({"pattern": "needle"});
+        let out = SearchFilesTool.execute(&args, &ctx).await.unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(out.contains("notes"), "{out}");
+        assert_eq!(out.lines().count(), 1, "{out}");
+    }
 }
